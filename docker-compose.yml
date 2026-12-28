@@ -1,0 +1,23 @@
+services:
+  nexusapi:
+    build: .
+    ports:
+      - "4000:4000"
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:4000}
+      APP_URL: ${PUBLIC_URL:-http://localhost:4000}
+      APP_SECRET: ${APP_SECRET:?Set APP_SECRET to a random string of 32+ characters}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      BILLING_MODE: ${BILLING_MODE:-manual}
+      ENABLE_MOCKS: ${ENABLE_MOCKS:-false}
+      ALLOW_PRIVATE_NETWORK: ${ALLOW_PRIVATE_NETWORK:-false}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_GROWTH: ${STRIPE_PRICE_GROWTH:-}
+      STRIPE_PRICE_SCALE: ${STRIPE_PRICE_SCALE:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+    volumes:
+      - nexus-data:/data
+    restart: unless-stopped
+volumes:
+  nexus-data:
