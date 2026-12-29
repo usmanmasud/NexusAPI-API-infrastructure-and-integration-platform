@@ -19,7 +19,13 @@ import { router as analytics } from './routes/analytics.ts';
 import { router as portal, publicRouter } from './routes/portal.ts';
 import { router as billing, stripeWebhook } from './routes/billing.ts';
 import { router as mock } from './mock.ts';
-import { db } from './db.ts';
+import { ping } from './db.ts';
+import { invalidateOrg } from './lib/cache.ts';
+import { metrics } from './lib/metrics.ts';
+import { pingRedis } from './lib/redis.ts';
+import { flushWrites } from './lib/writeBuffer.ts';
+
+export const lifecycle = { draining: false };
 
 export function createApp() {
   const app = express();
@@ -28,12 +34,27 @@ export function createApp() {
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     req.requestId = newId('req');
+    if (lifecycle.draining) res.setHeader('connection', 'close');
+    const plane = req.path.startsWith('/gw/') ? 'gateway' : req.path.startsWith('/api/') ? 'api' : req.path.startsWith('/in/') ? 'ingest' : 'other';
+    res.on('finish', () => metrics.httpRequests.inc({ plane, status: `${Math.floor(res.statusCode / 100)}xx` }));
     next();
   });
 
+  // Liveness: the process is up. Readiness: dependencies reachable and not draining.
   app.get('/healthz', (_req, res) => {
-    db.prepare('SELECT 1').get();
-    res.json({ status: 'ok', version: '1.0.0', uptime: Math.round(process.uptime()) });
+    res.json({ status: 'ok', version: '1.1.0', uptime: Math.round(process.uptime()) });
+  });
+  app.get('/readyz', async (_req, res) => {
+    const [db, redis] = await Promise.all([ping(), pingRedis()]);
+    const ready = db && redis !== false && !lifecycle.draining;
+    res.status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'unavailable', db, redis: redis ?? 'disabled', draining: lifecycle.draining });
+  });
+  app.get('/metrics', (req, res) => {
+    if (config.metricsToken && req.headers.authorization !== `Bearer ${config.metricsToken}`) {
+      res.status(401).type('text/plain').send('unauthorized');
+      return;
+    }
+    res.type('text/plain; version=0.0.4').send(metrics.render());
   });
 
   // Data plane: gateway proxy & inbound webhooks (raw bodies, no cookies, no CSP needed)
@@ -62,6 +83,20 @@ export function createApp() {
 
   const v1 = express.Router();
   v1.use(authenticate);
+  // Any successful write through the management API drops this org's hot-path cache on every instance.
+  v1.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.on('finish', () => {
+        if (res.statusCode < 400 && req.auth) invalidateOrg(req.auth.org.id);
+      });
+    }
+    next();
+  });
+  // Analytics and billing read the request log and usage counters: write out buffered rows first.
+  v1.use(['/logs', '/metrics', '/billing'], async (_req, _res, next) => {
+    await flushWrites();
+    next();
+  });
   v1.use('/auth', auth);
   v1.use('/', orgs);
   v1.use('/api-keys', apiKeys);

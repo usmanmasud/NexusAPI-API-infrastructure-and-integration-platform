@@ -12,6 +12,13 @@ export interface TestCtx {
 
 export async function startServer(): Promise<TestCtx> {
   const { createApp } = await import('../src/app.ts');
+  const db = await import('../src/db.ts');
+  const { startWriteBuffer, stopWriteBuffer } = await import('../src/lib/writeBuffer.ts');
+  const redis = await import('../src/lib/redis.ts');
+  await db.initDb();
+  await redis.initRedis();
+  if (db.dialect === 'postgres') await db.truncateAll();
+  startWriteBuffer();
   const app = createApp();
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(0, () => resolve(s));
@@ -20,7 +27,12 @@ export async function startServer(): Promise<TestCtx> {
   return {
     base: `http://127.0.0.1:${port}`,
     server,
-    close: () => new Promise((r) => server.close(() => r())),
+    close: async () => {
+      await new Promise<void>((r) => server.close(() => r()));
+      await stopWriteBuffer();
+      await redis.closeRedis();
+      await db.closeDb();
+    },
   };
 }
 

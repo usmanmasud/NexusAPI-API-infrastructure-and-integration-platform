@@ -1,6 +1,7 @@
 import express, { Router, type Request, type Response } from 'express';
 import { config } from '../config.ts';
 import { all, json, one } from '../db.ts';
+import { cache } from '../lib/cache.ts';
 import { newId } from '../lib/ids.ts';
 import { HOP_BY_HOP, OutboundError } from '../lib/http.ts';
 import { getPlan } from '../lib/plans.ts';
@@ -8,7 +9,6 @@ import { limiter } from '../lib/ratelimit.ts';
 import { incrementUsage, periodUsage } from '../lib/usage.ts';
 import { extractApiKey, findApiKey, type KeyRow, type OrgRow } from '../middleware/auth.ts';
 import { callService, forwardableHeaders, logRequest, matchRoute, runFlow, type FlowStep, type RouteRow, type ServiceRow } from '../services/gateway.ts';
-import { serviceResolver } from './flows.ts';
 
 /**
  * Public API gateway.
@@ -29,7 +29,7 @@ interface GatewayCaller {
 }
 
 /** Shared pre-flight: key auth, org match, quota. Returns null when a response was already sent. */
-function preflight(req: Request, res: Response): GatewayCaller | null {
+async function preflight(req: Request, res: Response): Promise<GatewayCaller | null> {
   const requestId = newId('req');
   req.requestId = requestId;
   res.setHeader('x-nexus-request-id', requestId);
@@ -39,7 +39,7 @@ function preflight(req: Request, res: Response): GatewayCaller | null {
     gwError(res, 401, 'missing_api_key', 'Provide an API key via the "x-api-key" header or "Authorization: Bearer <key>"');
     return null;
   }
-  const found = findApiKey(secret);
+  const found = await findApiKey(secret);
   if (!found || found.org.slug !== req.params.org) {
     gwError(res, 401, 'invalid_api_key', 'Invalid, expired or revoked API key for this organization');
     return null;
@@ -51,16 +51,26 @@ function preflight(req: Request, res: Response): GatewayCaller | null {
     return null;
   }
   const plan = getPlan(org.plan);
-  if (!plan.overage.apiRequests && periodUsage(org.id, 'api_requests') >= plan.included.apiRequests) {
+  if (!plan.overage.apiRequests && await periodUsage(org.id, 'api_requests') >= plan.included.apiRequests) {
     gwError(res, 429, 'quota_exceeded', `Monthly request quota of ${plan.included.apiRequests.toLocaleString()} reached. Upgrade your plan to continue.`);
     return null;
   }
   return { key, org };
 }
 
-function applyRateLimit(res: Response, bucket: string, limit: number | null | undefined): boolean {
+// Hot-path lookups, cached per instance and invalidated on any write to the org (see cache.ts).
+const tags = (orgIdValue: string) => () => [`org:${orgIdValue}`];
+const cachedService = (orgIdValue: string, slug: string) =>
+  cache.wrap(`svc:${orgIdValue}:${slug}`, tags(orgIdValue), () =>
+    one<ServiceRow & { slug: string }>('SELECT * FROM services WHERE org_id = ? AND slug = ?', orgIdValue, slug));
+const cachedRoutes = (orgIdValue: string, serviceId: string) =>
+  cache.wrap(`routes:${serviceId}`, tags(orgIdValue), () => all<RouteRow>('SELECT id, method, path FROM routes WHERE service_id = ?', serviceId));
+const cachedFlow = (orgIdValue: string, slug: string) =>
+  cache.wrap(`flow:${orgIdValue}:${slug}`, tags(orgIdValue), () => one('SELECT * FROM flows WHERE org_id = ? AND slug = ?', orgIdValue, slug));
+
+async function applyRateLimit(res: Response, bucket: string, limit: number | null | undefined): Promise<boolean> {
   if (!limit) return true;
-  const r = limiter.hit(bucket, limit);
+  const r = await limiter.hit(bucket, limit);
   res.setHeader('x-ratelimit-limit', String(r.limit));
   res.setHeader('x-ratelimit-remaining', String(r.remaining));
   res.setHeader('x-ratelimit-reset', String(Math.ceil(r.resetMs / 1000)));
@@ -77,15 +87,15 @@ const reqBytes = (req: Request) => (Buffer.isBuffer(req.body) ? req.body.length 
 
 router.all('/:org/flows/:flow', async (req, res) => {
   const started = performance.now();
-  const caller = preflight(req, res);
+  const caller = await preflight(req, res);
   if (!caller) return;
   const { key, org } = caller;
-  const flow = one('SELECT * FROM flows WHERE org_id = ? AND slug = ?', org.id, req.params.flow);
+  const flow = await cachedFlow(org.id, String(req.params.flow));
   const base = { orgId: org.id, kind: 'flow' as const, apiKeyId: key.id, method: req.method, path: req.originalUrl.replace(`/gw/${org.slug}`, ''), ip: req.ip, userAgent: req.headers['user-agent'], requestId: req.requestId, reqBytes: reqBytes(req) };
 
   if (!flow || !flow.enabled) return gwError(res, 404, 'not_found', `Flow "${req.params.flow}" not found`);
   if (req.method !== flow.method) return gwError(res, 405, 'method_not_allowed', `This flow accepts ${flow.method} requests`);
-  if (!applyRateLimit(res, `key:${key.id}`, key.rate_limit_per_min)) {
+  if (!(await applyRateLimit(res, `key:${key.id}`, key.rate_limit_per_min))) {
     logRequest({ ...base, targetId: flow.id, targetSlug: `flows/${flow.slug}`, status: 429, latencyMs: Math.round(performance.now() - started), error: 'rate_limited' });
     return;
   }
@@ -105,7 +115,7 @@ router.all('/:org/flows/:flow', async (req, res) => {
   const result = await runFlow(
     { steps: json.parse<FlowStep[]>(flow.steps, []), responseTemplate: json.parse(flow.response_template, null) },
     { body, query: req.query as Record<string, unknown>, headers },
-    serviceResolver(org.id),
+    (slug) => cachedService(org.id, slug),
   );
   const payload = JSON.stringify(result.body ?? null);
   res.status(result.status).set('x-nexus-flow-steps', String(result.steps.length)).type('application/json').send(payload);
@@ -118,10 +128,10 @@ router.all('/:org/flows/:flow', async (req, res) => {
 
 async function proxy(req: Request, res: Response) {
   const started = performance.now();
-  const caller = preflight(req, res);
+  const caller = await preflight(req, res);
   if (!caller) return;
   const { key, org } = caller;
-  const service = one<ServiceRow & { slug: string }>('SELECT * FROM services WHERE org_id = ? AND slug = ?', org.id, req.params.service);
+  const service = await cachedService(org.id, String(req.params.service));
   const rawPath = (req.params as any).path as string[] | string | undefined;
   const subPath = '/' + (Array.isArray(rawPath) ? rawPath.join('/') : (rawPath ?? ''));
   const search = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
@@ -139,13 +149,13 @@ async function proxy(req: Request, res: Response) {
     return gwError(res, 403, 'service_not_allowed', 'This API key is not allowed to access this service');
   }
   if (service.strict_routes) {
-    const routes = all<RouteRow>('SELECT id, method, path FROM routes WHERE service_id = ?', service.id);
+    const routes = await cachedRoutes(org.id, service.id);
     if (!matchRoute(routes, req.method, subPath)) {
       logRequest({ ...logBase, status: 404, latencyMs: elapsed(), error: 'route_not_found' });
       return gwError(res, 404, 'route_not_found', `${req.method} ${subPath} is not an exposed route of this service`);
     }
   }
-  if (!applyRateLimit(res, `key:${key.id}`, key.rate_limit_per_min) || !applyRateLimit(res, `svc:${service.id}`, service.rate_limit_per_min)) {
+  if (!(await applyRateLimit(res, `key:${key.id}`, key.rate_limit_per_min)) || !(await applyRateLimit(res, `svc:${service.id}`, service.rate_limit_per_min))) {
     logRequest({ ...logBase, status: 429, latencyMs: elapsed(), error: 'rate_limited' });
     return;
   }

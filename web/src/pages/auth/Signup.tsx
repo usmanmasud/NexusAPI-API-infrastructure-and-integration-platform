@@ -67,7 +67,9 @@ export default function Signup() {
         <Button type="submit" className="w-full" size="lg" loading={loading}>
           Create account
         </Button>
-        <p className="text-center text-xs text-slate-400">By creating an account you agree to the Terms of Service and Privacy Policy.</p>
+        <p className="text-center text-xs text-slate-400">By creating an account you agree to the{' '}
+          <Link to="/terms" className="underline hover:text-slate-600">Terms of Service</Link> and{' '}
+          <Link to="/privacy" className="underline hover:text-slate-600">Privacy Policy</Link>.</p>
       </form>
     </AuthShell>
   );

@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { config } from '../config.ts';
-import { all, insert, json, one, run, tx, type Row } from '../db.ts';
+import { all, insert, json, one, run, skipLocked, tx, type Row } from '../db.ts';
+import { publish, subscribe } from '../lib/redis.ts';
+import { metrics } from '../lib/metrics.ts';
 import { decrypt, hmacSha256, safeEqual } from '../lib/crypto.ts';
 import { paymentRequired } from '../lib/errors.ts';
 import { send, OutboundError } from '../lib/http.ts';
@@ -62,25 +64,25 @@ export interface PublishResult {
   duplicate: boolean;
 }
 
-export function publishEvent(orgId: string, input: PublishInput): PublishResult {
+export async function publishEvent(orgId: string, input: PublishInput): Promise<PublishResult> {
   if (input.idempotencyKey) {
-    const existing = one('SELECT * FROM messages WHERE org_id = ? AND idempotency_key = ?', orgId, input.idempotencyKey);
+    const existing = await one('SELECT * FROM messages WHERE org_id = ? AND idempotency_key = ?', orgId, input.idempotencyKey);
     if (existing) {
-      const count = one<{ n: number }>('SELECT COUNT(*) AS n FROM deliveries WHERE message_id = ?', existing.id)!.n;
+      const count = (await one<{ n: number }>('SELECT COUNT(*) AS n FROM deliveries WHERE message_id = ?', existing.id))!.n;
       return { message: existing, deliveries: count, duplicate: true };
     }
   }
 
   if (!input.system) {
-    const org = one<{ plan: string }>('SELECT plan FROM orgs WHERE id = ?', orgId)!;
+    const org = (await one<{ plan: string }>('SELECT plan FROM orgs WHERE id = ?', orgId))!;
     const plan = getPlan(org.plan);
-    if (!plan.overage.webhookMessages && periodUsage(orgId, 'webhook_messages') >= plan.included.webhookMessages) {
+    if (!plan.overage.webhookMessages && await periodUsage(orgId, 'webhook_messages') >= plan.included.webhookMessages) {
       throw paymentRequired(`Monthly webhook message quota of ${plan.included.webhookMessages.toLocaleString()} reached. Upgrade your plan to continue.`);
     }
   }
 
   const now = Date.now();
-  const result = tx(() => {
+  const result = await tx(async () => {
     const message = {
       id: newId('msg'),
       org_id: orgId,
@@ -90,14 +92,14 @@ export function publishEvent(orgId: string, input: PublishInput): PublishResult 
       source_id: input.sourceId ?? null,
       created_at: now,
     };
-    insert('messages', message);
+    await insert('messages', message);
     const endpoints = input.endpointId
-      ? all('SELECT id, event_types FROM webhook_endpoints WHERE id = ? AND org_id = ?', input.endpointId, orgId)
-      : all('SELECT id, event_types FROM webhook_endpoints WHERE org_id = ? AND enabled = 1', orgId);
+      ? await all('SELECT id, event_types FROM webhook_endpoints WHERE id = ? AND org_id = ?', input.endpointId, orgId)
+      : await all('SELECT id, event_types FROM webhook_endpoints WHERE org_id = ? AND enabled = 1', orgId);
     let deliveries = 0;
     for (const ep of endpoints) {
       if (!input.endpointId && !matchesEvent(json.parse<string[]>(ep.event_types, ['*']), input.eventType)) continue;
-      insert('deliveries', {
+      await insert('deliveries', {
         id: newId('dlv'),
         org_id: orgId,
         message_id: message.id,
@@ -118,16 +120,16 @@ export function publishEvent(orgId: string, input: PublishInput): PublishResult 
   return { ...result, duplicate: false };
 }
 
-export function emitSystemEvent(orgId: string, eventType: string, payload: unknown) {
+export async function emitSystemEvent(orgId: string, eventType: string, payload: unknown) {
   try {
-    publishEvent(orgId, { eventType, payload, system: true });
+    await publishEvent(orgId, { eventType, payload, system: true });
   } catch (err) {
     logger.warn('failed to emit system event', { orgId, eventType, err: String(err) });
   }
 }
 
-export function retryDelivery(orgId: string, deliveryId: string): boolean {
-  const res = run(
+export async function retryDelivery(orgId: string, deliveryId: string): Promise<boolean> {
+  const res = await run(
     `UPDATE deliveries SET status = 'pending', next_attempt_at = ?, updated_at = ?, completed_at = NULL
       WHERE id = ? AND org_id = ? AND status IN ('failed', 'success')`,
     Date.now(), Date.now(), deliveryId, orgId,
@@ -167,7 +169,7 @@ interface DueRow {
 async function attempt(row: DueRow) {
   const now = Date.now();
   if (!row.endpoint_enabled) {
-    run(
+    await run(
       `UPDATE deliveries SET status = 'failed', last_error = 'Endpoint disabled', updated_at = ?, completed_at = ? WHERE id = ?`,
       now, now, row.id,
     );
@@ -209,8 +211,8 @@ async function attempt(row: DueRow) {
   const schedule = config.webhookRetrySchedule;
   const exhausted = attemptNo > schedule.length;
 
-  tx(() => {
-    insert('delivery_attempts', {
+  await tx(async () => {
+    await insert('delivery_attempts', {
       id: newId('att'),
       delivery_id: row.id,
       org_id: row.org_id,
@@ -222,14 +224,14 @@ async function attempt(row: DueRow) {
       created_at: finished,
     });
     if (ok) {
-      run(
+      await run(
         `UPDATE deliveries SET status = 'success', attempts = ?, last_status_code = ?, last_error = NULL,
            next_attempt_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`,
         attemptNo, statusCode, finished, finished, row.id,
       );
-      run('UPDATE webhook_endpoints SET consecutive_failures = 0 WHERE id = ?', row.endpoint_id);
+      await run('UPDATE webhook_endpoints SET consecutive_failures = 0 WHERE id = ?', row.endpoint_id);
     } else {
-      run(
+      await run(
         `UPDATE deliveries SET status = ?, attempts = ?, last_status_code = ?, last_error = ?,
            next_attempt_at = ?, updated_at = ?, completed_at = ? WHERE id = ?`,
         exhausted ? 'failed' : 'retrying',
@@ -241,28 +243,33 @@ async function attempt(row: DueRow) {
         exhausted ? finished : null,
         row.id,
       );
-      run('UPDATE webhook_endpoints SET consecutive_failures = consecutive_failures + 1 WHERE id = ?', row.endpoint_id);
+      await run('UPDATE webhook_endpoints SET consecutive_failures = consecutive_failures + 1 WHERE id = ?', row.endpoint_id);
     }
   });
   incrementUsage(row.org_id, 'webhook_deliveries');
+  metrics.webhookDeliveries.inc({ result: ok ? 'success' : exhausted ? 'failed' : 'retrying' });
 
   if (!ok && row.consecutive_failures + 1 >= DISABLE_AFTER_FAILURES) {
-    const res = run(
+    const res = await run(
       `UPDATE webhook_endpoints SET enabled = 0, disabled_reason = ?, updated_at = ? WHERE id = ? AND enabled = 1`,
       `Automatically disabled after ${DISABLE_AFTER_FAILURES} consecutive failed attempts`,
       finished,
       row.endpoint_id,
     );
     if (Number(res.changes) > 0) {
-      auditSystem(row.org_id, 'webhook_endpoint.auto_disabled', row.endpoint_id, { url: row.url });
-      emitSystemEvent(row.org_id, 'nexus.endpoint.disabled', { endpoint_id: row.endpoint_id, url: row.url });
+      await auditSystem(row.org_id, 'webhook_endpoint.auto_disabled', row.endpoint_id, { url: row.url });
+      await emitSystemEvent(row.org_id, 'nexus.endpoint.disabled', { endpoint_id: row.endpoint_id, url: row.url });
     }
   }
 }
 
-class Dispatcher {
+const KICK_CHANNEL = 'nexus:dispatch';
+const BATCH = 50;
+const LEASE_MS = 5 * 60_000; // a claimed delivery is retried after this if its worker dies mid-attempt
+
+export class Dispatcher {
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
+  private running: Promise<number> | null = null;
   private pendingKick = false;
   private inflight = new Set<Promise<void>>();
 
@@ -270,6 +277,7 @@ class Dispatcher {
     if (this.timer) return;
     this.timer = setInterval(() => void this.tick(), intervalMs);
     this.timer.unref();
+    void subscribe(KICK_CHANNEL, () => this.kick(false));
   }
 
   stop() {
@@ -277,7 +285,15 @@ class Dispatcher {
     this.timer = null;
   }
 
-  kick() {
+  /** Wait for in-flight attempts to finish (used during graceful shutdown). */
+  async idle() {
+    await this.running;
+    await Promise.allSettled([...this.inflight]);
+  }
+
+  /** Wake the dispatcher now instead of on the next interval; broadcasts to worker instances via Redis. */
+  kick(broadcast = true) {
+    if (broadcast) void publish(KICK_CHANNEL, '1');
     if (!this.timer) return;
     if (this.running) {
       this.pendingKick = true;
@@ -286,47 +302,56 @@ class Dispatcher {
     setImmediate(() => void this.tick());
   }
 
+  /** Atomically lease up to BATCH due deliveries. SKIP LOCKED lets many workers claim disjoint batches. */
+  private async claim(now: number): Promise<DueRow[]> {
+    const claimed = await all<{ id: string }>(
+      `UPDATE deliveries SET next_attempt_at = ?
+        WHERE id IN (SELECT id FROM deliveries
+                      WHERE status IN ('pending', 'retrying') AND next_attempt_at <= ?
+                      ORDER BY next_attempt_at LIMIT ${BATCH} ${skipLocked})
+       RETURNING id`,
+      now + LEASE_MS, now,
+    );
+    if (!claimed.length) return [];
+    return all<DueRow>(
+      `SELECT d.id, d.org_id, d.attempts, d.next_attempt_at, d.endpoint_id,
+              e.url, e.secret_enc, e.headers, e.enabled AS endpoint_enabled, e.consecutive_failures,
+              m.id AS message_id, m.event_type, m.payload, m.created_at AS message_created_at
+         FROM deliveries d
+         JOIN webhook_endpoints e ON e.id = d.endpoint_id
+         JOIN messages m ON m.id = d.message_id
+        WHERE d.id IN (${claimed.map(() => '?').join(', ')})`,
+      ...claimed.map((c) => c.id),
+    );
+  }
+
   /** Process all due deliveries once. Exposed for tests and manual draining. */
-  async tick(): Promise<number> {
-    if (this.running) return 0;
-    this.running = true;
-    let processed = 0;
-    try {
-      do {
-        this.pendingKick = false;
-        const now = Date.now();
-        const due = all<DueRow>(
-          `SELECT d.id, d.org_id, d.attempts, d.next_attempt_at, d.endpoint_id,
-                  e.url, e.secret_enc, e.headers, e.enabled AS endpoint_enabled, e.consecutive_failures,
-                  m.id AS message_id, m.event_type, m.payload, m.created_at AS message_created_at
-             FROM deliveries d
-             JOIN webhook_endpoints e ON e.id = d.endpoint_id
-             JOIN messages m ON m.id = d.message_id
-            WHERE d.status IN ('pending', 'retrying') AND d.next_attempt_at <= ?
-            ORDER BY d.next_attempt_at LIMIT 50`,
-          now,
-        );
-        const batch: Promise<void>[] = [];
-        for (const row of due) {
-          // Claim with an optimistic lock so concurrent workers never double-send.
-          const claim = run(
-            'UPDATE deliveries SET next_attempt_at = ? WHERE id = ? AND next_attempt_at = ?',
-            now + 5 * 60_000, row.id, row.next_attempt_at,
-          );
-          if (Number(claim.changes) !== 1) continue;
-          const p = attempt(row).catch((err) => logger.error('delivery attempt crashed', { id: row.id, err: String(err) }));
-          this.inflight.add(p);
-          p.finally(() => this.inflight.delete(p));
-          batch.push(p);
-        }
-        await Promise.all(batch);
-        processed += batch.length;
-        if (due.length === 50) this.pendingKick = true;
-      } while (this.pendingKick);
-    } finally {
-      this.running = false;
-    }
-    return processed;
+  tick(): Promise<number> {
+    if (this.running) return Promise.resolve(0);
+    this.running = (async () => {
+      let processed = 0;
+      try {
+        do {
+          this.pendingKick = false;
+          const due = await this.claim(Date.now());
+          const batch = due.map((row) => {
+            const p = attempt(row).catch((err) => logger.error('delivery attempt crashed', { id: row.id, err: String(err) }));
+            this.inflight.add(p);
+            p.finally(() => this.inflight.delete(p));
+            return p;
+          });
+          await Promise.all(batch);
+          processed += batch.length;
+          if (due.length === BATCH) this.pendingKick = true;
+        } while (this.pendingKick && this.timer !== null);
+      } catch (err) {
+        logger.error('dispatcher tick failed', { err: String(err) });
+      } finally {
+        this.running = null;
+      }
+      return processed;
+    })();
+    return this.running;
   }
 }
 

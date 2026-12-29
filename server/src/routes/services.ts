@@ -72,23 +72,23 @@ const routeSchema = z.object({
   responseExample: z.string().max(20_000).nullable().optional(),
 });
 
-function getService(req: any): ServiceRow & Record<string, any> {
-  const s = one<ServiceRow>('SELECT * FROM services WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
+async function getService(req: any): Promise<ServiceRow & Record<string, any>> {
+  const s = await one<ServiceRow>('SELECT * FROM services WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
   if (!s) throw notFound('Service');
   return s;
 }
 
-router.get('/', requireAuth('read'), (req, res) => {
+router.get('/', requireAuth('read'), async (req, res) => {
   const since = Date.now() - 86_400_000;
   const stats = new Map(
-    all(
-      `SELECT target_id, COUNT(*) AS requests, SUM(status >= 500 OR status = 0) AS errors, AVG(latency_ms) AS avg_latency
+    (await all(
+      `SELECT target_id, COUNT(*) AS requests, SUM(CASE WHEN status >= 500 OR status = 0 THEN 1 ELSE 0 END) AS errors, AVG(latency_ms) AS avg_latency
          FROM request_logs WHERE org_id = ? AND kind = 'service' AND created_at >= ? GROUP BY target_id`,
       orgId(req), since,
-    ).map((r) => [r.target_id, r]),
+    )).map((r) => [r.target_id, r]),
   );
-  const routeCounts = new Map(all('SELECT service_id, COUNT(*) AS n FROM routes WHERE org_id = ? GROUP BY service_id', orgId(req)).map((r) => [r.service_id, r.n]));
-  const rows = all('SELECT * FROM services WHERE org_id = ? ORDER BY created_at', orgId(req));
+  const routeCounts = new Map((await all('SELECT service_id, COUNT(*) AS n FROM routes WHERE org_id = ? GROUP BY service_id', orgId(req))).map((r) => [r.service_id, r.n]));
+  const rows = await all('SELECT * FROM services WHERE org_id = ? ORDER BY created_at', orgId(req));
   res.json({
     data: rows.map((s) => {
       const st = stats.get(s.id);
@@ -101,13 +101,13 @@ router.get('/', requireAuth('read'), (req, res) => {
   });
 });
 
-router.post('/', requireAuth('write'), (req, res) => {
+router.post('/', requireAuth('write'), async (req, res) => {
   const body = serviceSchema.parse(req.body);
   if (body.slug === 'flows') throw badRequest('"flows" is a reserved slug');
   const limit = getPlan(req.auth!.org.plan).limits.services;
-  const count = one<{ n: number }>('SELECT COUNT(*) AS n FROM services WHERE org_id = ?', orgId(req))!.n;
+  const count = (await one<{ n: number }>('SELECT COUNT(*) AS n FROM services WHERE org_id = ?', orgId(req)))!.n;
   if (limit !== null && count >= limit) throw paymentRequired(`Your plan allows up to ${limit} services. Upgrade to add more.`);
-  if (one('SELECT 1 FROM services WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) throw conflict(`A service with slug "${body.slug}" already exists`);
+  if (await one('SELECT 1 FROM services WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) throw conflict(`A service with slug "${body.slug}" already exists`);
   const now = Date.now();
   const row = {
     id: newId('svc'),
@@ -128,25 +128,25 @@ router.post('/', requireAuth('write'), (req, res) => {
     created_at: now,
     updated_at: now,
   };
-  insert('services', row);
-  audit(req, 'service.created', row.id, { name: row.name, baseUrl: row.base_url });
+  await insert('services', row);
+  await audit(req, 'service.created', row.id, { name: row.name, baseUrl: row.base_url });
   res.status(201).json({ service: publicService(row) });
 });
 
-router.get('/:id', requireAuth('read'), (req, res) => {
-  const s = getService(req);
-  const routes = all('SELECT * FROM routes WHERE service_id = ? ORDER BY path, method', s.id).map(publicRoute);
+router.get('/:id', requireAuth('read'), async (req, res) => {
+  const s = await getService(req);
+  const routes = (await all('SELECT * FROM routes WHERE service_id = ? ORDER BY path, method', s.id)).map(publicRoute);
   res.json({ service: publicService(s), routes, gatewayUrl: `${config.publicUrl}/gw/${req.auth!.org.slug}/${s.slug}` });
 });
 
-router.patch('/:id', requireAuth('write'), (req, res) => {
-  const s = getService(req);
+router.patch('/:id', requireAuth('write'), async (req, res) => {
+  const s = await getService(req);
   const body = serviceSchema.partial().parse(req.body);
   if (body.slug && body.slug !== s.slug) {
     if (body.slug === 'flows') throw badRequest('"flows" is a reserved slug');
-    if (one('SELECT 1 FROM services WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) throw conflict(`A service with slug "${body.slug}" already exists`);
+    if (await one('SELECT 1 FROM services WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) throw conflict(`A service with slug "${body.slug}" already exists`);
   }
-  run(
+  await run(
     `UPDATE services SET name = ?, slug = ?, description = ?, base_url = ?, auth_type = ?, auth_name = ?, auth_value_enc = ?,
        timeout_ms = ?, retries = ?, rate_limit_per_min = ?, strict_routes = ?, is_public = ?, enabled = ?, updated_at = ? WHERE id = ?`,
     body.name ?? s.name,
@@ -166,21 +166,21 @@ router.patch('/:id', requireAuth('write'), (req, res) => {
     s.id,
   );
   const { authValue: _secret, ...logged } = body;
-  audit(req, 'service.updated', s.id, logged);
-  res.json({ service: publicService(one('SELECT * FROM services WHERE id = ?', s.id)) });
+  await audit(req, 'service.updated', s.id, logged);
+  res.json({ service: publicService(await one('SELECT * FROM services WHERE id = ?', s.id)) });
 });
 
-router.delete('/:id', requireAuth('write'), (req, res) => {
-  const s = getService(req);
-  run('DELETE FROM services WHERE id = ?', s.id);
-  audit(req, 'service.deleted', s.id, { name: s.name });
+router.delete('/:id', requireAuth('write'), async (req, res) => {
+  const s = await getService(req);
+  await run('DELETE FROM services WHERE id = ?', s.id);
+  await audit(req, 'service.deleted', s.id, { name: s.name });
   res.status(204).end();
 });
 
 // ---------- Routes (endpoints documented / allowed on a service) ----------
 
-router.post('/:id/routes', requireAuth('write'), (req, res) => {
-  const s = getService(req);
+router.post('/:id/routes', requireAuth('write'), async (req, res) => {
+  const s = await getService(req);
   const body = routeSchema.parse(req.body);
   const row = {
     id: newId('rte'),
@@ -194,17 +194,17 @@ router.post('/:id/routes', requireAuth('write'), (req, res) => {
     response_example: body.responseExample ?? null,
     created_at: Date.now(),
   };
-  insert('routes', row);
-  audit(req, 'route.created', row.id, { service: s.slug, method: row.method, path: row.path });
+  await insert('routes', row);
+  await audit(req, 'route.created', row.id, { service: s.slug, method: row.method, path: row.path });
   res.status(201).json({ route: publicRoute(row) });
 });
 
-router.patch('/:id/routes/:routeId', requireAuth('write'), (req, res) => {
-  const s = getService(req);
-  const r = one('SELECT * FROM routes WHERE id = ? AND service_id = ?', req.params.routeId, s.id);
+router.patch('/:id/routes/:routeId', requireAuth('write'), async (req, res) => {
+  const s = await getService(req);
+  const r = await one('SELECT * FROM routes WHERE id = ? AND service_id = ?', req.params.routeId, s.id);
   if (!r) throw notFound('Route');
   const body = routeSchema.partial().parse(req.body);
-  run(
+  await run(
     'UPDATE routes SET method = ?, path = ?, summary = ?, description = ?, request_example = ?, response_example = ? WHERE id = ?',
     body.method ?? r.method,
     body.path ?? r.path,
@@ -214,20 +214,20 @@ router.patch('/:id/routes/:routeId', requireAuth('write'), (req, res) => {
     body.responseExample !== undefined ? body.responseExample : r.response_example,
     r.id,
   );
-  res.json({ route: publicRoute(one('SELECT * FROM routes WHERE id = ?', r.id)) });
+  res.json({ route: publicRoute(await one('SELECT * FROM routes WHERE id = ?', r.id)) });
 });
 
-router.delete('/:id/routes/:routeId', requireAuth('write'), (req, res) => {
-  const s = getService(req);
-  run('DELETE FROM routes WHERE id = ? AND service_id = ?', req.params.routeId, s.id);
-  audit(req, 'route.deleted', req.params.routeId, { service: s.slug });
+router.delete('/:id/routes/:routeId', requireAuth('write'), async (req, res) => {
+  const s = await getService(req);
+  await run('DELETE FROM routes WHERE id = ? AND service_id = ?', req.params.routeId, s.id);
+  await audit(req, 'route.deleted', req.params.routeId, { service: s.slug });
   res.status(204).end();
 });
 
 // ---------- API console (send a test request through the service config) ----------
 
 router.post('/:id/test', requireAuth('write'), async (req, res) => {
-  const s = getService(req);
+  const s = await getService(req);
   const body = z
     .object({
       method: z.enum(METHODS).exclude(['ANY']).default('GET'),

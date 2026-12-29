@@ -35,11 +35,11 @@ const sourceSchema = z.object({
   enabled: z.boolean().default(true),
 });
 
-router.get('/', requireAuth('read'), (req, res) => {
-  res.json({ data: all('SELECT * FROM sources WHERE org_id = ? ORDER BY created_at', orgId(req)).map(publicSource) });
+router.get('/', requireAuth('read'), async (req, res) => {
+  res.json({ data: (await all('SELECT * FROM sources WHERE org_id = ? ORDER BY created_at', orgId(req))).map(publicSource) });
 });
 
-router.post('/', requireAuth('write'), (req, res) => {
+router.post('/', requireAuth('write'), async (req, res) => {
   const body = sourceSchema.parse(req.body);
   const row = {
     id: newId('src'),
@@ -53,16 +53,16 @@ router.post('/', requireAuth('write'), (req, res) => {
     enabled: body.enabled,
     created_at: Date.now(),
   };
-  insert('sources', row);
-  audit(req, 'source.created', row.id, { name: row.name });
+  await insert('sources', row);
+  await audit(req, 'source.created', row.id, { name: row.name });
   res.status(201).json({ source: publicSource({ ...row, received_count: 0 }) });
 });
 
-router.patch('/:id', requireAuth('write'), (req, res) => {
-  const s = one('SELECT * FROM sources WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
+router.patch('/:id', requireAuth('write'), async (req, res) => {
+  const s = await one('SELECT * FROM sources WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
   if (!s) throw notFound('Source');
   const body = sourceSchema.partial().parse(req.body);
-  run(
+  await run(
     'UPDATE sources SET name = ?, event_type = ?, verify_type = ?, verify_header = ?, verify_secret_enc = ?, enabled = ? WHERE id = ?',
     body.name ?? s.name,
     body.eventType ?? s.event_type,
@@ -72,13 +72,13 @@ router.patch('/:id', requireAuth('write'), (req, res) => {
     body.enabled ?? !!s.enabled,
     s.id,
   );
-  audit(req, 'source.updated', s.id);
-  res.json({ source: publicSource(one('SELECT * FROM sources WHERE id = ?', s.id)) });
+  await audit(req, 'source.updated', s.id);
+  res.json({ source: publicSource(await one('SELECT * FROM sources WHERE id = ?', s.id)) });
 });
 
-router.delete('/:id', requireAuth('write'), (req, res) => {
-  run('DELETE FROM sources WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
-  audit(req, 'source.deleted', req.params.id);
+router.delete('/:id', requireAuth('write'), async (req, res) => {
+  await run('DELETE FROM sources WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
+  await audit(req, 'source.deleted', req.params.id);
   res.status(204).end();
 });
 
@@ -106,8 +106,8 @@ export function verifyInbound(source: any, headers: Record<string, string | stri
   }
 }
 
-ingest.post('/:token', (req, res) => {
-  const source = one('SELECT * FROM sources WHERE token = ?', req.params.token);
+ingest.post('/:token', async (req, res) => {
+  const source = await one('SELECT * FROM sources WHERE token = ?', req.params.token);
   if (!source || !source.enabled) throw notFound('Source');
   const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
   if (!verifyInbound(source, req.headers, raw)) throw new HttpError(401, 'invalid_signature', 'Signature verification failed');
@@ -118,12 +118,12 @@ ingest.post('/:token', (req, res) => {
   } catch {
     data = { raw: text };
   }
-  const result = publishEvent(source.org_id, {
+  const result = await publishEvent(source.org_id, {
     eventType: source.event_type,
     payload: data,
     sourceId: source.id,
     idempotencyKey: typeof req.headers['idempotency-key'] === 'string' ? `src:${source.id}:${req.headers['idempotency-key']}` : null,
   });
-  run('UPDATE sources SET received_count = received_count + 1, last_received_at = ? WHERE id = ?', Date.now(), source.id);
+  await run('UPDATE sources SET received_count = received_count + 1, last_received_at = ? WHERE id = ?', Date.now(), source.id);
   res.status(202).json({ received: true, eventId: result.message.id });
 });

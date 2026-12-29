@@ -19,11 +19,11 @@ const settings = (o: any) => ({
   url: `${config.appUrl}/portal/${o.slug}`,
 });
 
-router.get('/', requireAuth('read'), (req, res) => {
-  res.json({ portal: settings(one('SELECT * FROM orgs WHERE id = ?', orgId(req))) });
+router.get('/', requireAuth('read'), async (req, res) => {
+  res.json({ portal: settings(await one('SELECT * FROM orgs WHERE id = ?', orgId(req))) });
 });
 
-router.patch('/', requireAuth('admin'), (req, res) => {
+router.patch('/', requireAuth('admin'), async (req, res) => {
   const body = z
     .object({
       enabled: z.boolean().optional(),
@@ -33,8 +33,8 @@ router.patch('/', requireAuth('admin'), (req, res) => {
       supportUrl: z.string().url().nullable().optional(),
     })
     .parse(req.body);
-  const o = one('SELECT * FROM orgs WHERE id = ?', orgId(req))!;
-  run(
+  const o = (await one('SELECT * FROM orgs WHERE id = ?', orgId(req)))!;
+  await run(
     'UPDATE orgs SET portal_enabled = ?, portal_title = ?, portal_description = ?, portal_accent = ?, portal_support_url = ? WHERE id = ?',
     body.enabled ?? !!o.portal_enabled,
     body.title ?? o.portal_title,
@@ -43,22 +43,22 @@ router.patch('/', requireAuth('admin'), (req, res) => {
     body.supportUrl !== undefined ? body.supportUrl : o.portal_support_url,
     o.id,
   );
-  audit(req, 'portal.updated', o.id, body);
-  res.json({ portal: settings(one('SELECT * FROM orgs WHERE id = ?', o.id)) });
+  await audit(req, 'portal.updated', o.id, body);
+  res.json({ portal: settings(await one('SELECT * FROM orgs WHERE id = ?', o.id)) });
 });
 
 /** Public, unauthenticated endpoints: developer portal content, OpenAPI and plans. */
 export const publicRouter = Router();
 
-publicRouter.get('/plans', (_req, res) => {
+publicRouter.get('/plans', async (_req, res) => {
   res.json({ data: Object.values(PLANS) });
 });
 
-function portalData(slug: string) {
-  const org = one('SELECT * FROM orgs WHERE slug = ?', slug);
+async function portalData(slug: string) {
+  const org = await one('SELECT * FROM orgs WHERE slug = ?', slug);
   if (!org || !org.portal_enabled) throw notFound('Developer portal');
-  const services = all('SELECT * FROM services WHERE org_id = ? AND is_public = 1 AND enabled = 1 ORDER BY name', org.id);
-  const routes = all('SELECT * FROM routes WHERE org_id = ? ORDER BY path, method', org.id);
+  const services = await all('SELECT * FROM services WHERE org_id = ? AND is_public = 1 AND enabled = 1 ORDER BY name', org.id);
+  const routes = await all('SELECT * FROM routes WHERE org_id = ? ORDER BY path, method', org.id);
   const gatewayBase = `${config.publicUrl}/gw/${org.slug}`;
   return {
     org,
@@ -73,14 +73,14 @@ function portalData(slug: string) {
         .filter((r) => r.service_id === s.id)
         .map((r) => ({ method: r.method, path: r.path, summary: r.summary, description: r.description, requestExample: r.request_example, responseExample: r.response_example })),
     })),
-    flows: all('SELECT * FROM flows WHERE org_id = ? AND enabled = 1 ORDER BY name', org.id).map((f) => ({
+    flows: (await all('SELECT * FROM flows WHERE org_id = ? AND enabled = 1 ORDER BY name', org.id)).map((f) => ({
       name: f.name,
       slug: f.slug,
       description: f.description,
       method: f.method,
       url: `${gatewayBase}/flows/${f.slug}`,
     })),
-    eventTypes: all('SELECT * FROM event_types WHERE org_id = ? AND archived = 0 ORDER BY name', org.id).map((t) => ({
+    eventTypes: (await all('SELECT * FROM event_types WHERE org_id = ? AND archived = 0 ORDER BY name', org.id)).map((t) => ({
       name: t.name,
       description: t.description,
       example: json.parse(t.example, null),
@@ -88,16 +88,16 @@ function portalData(slug: string) {
   };
 }
 
-publicRouter.get('/portal/:slug', (req, res) => {
-  const { org, ...data } = portalData(req.params.slug);
+publicRouter.get('/portal/:slug', async (req, res) => {
+  const { org, ...data } = await portalData(req.params.slug);
   res.json({
     portal: { name: org.name, ...settings(org) },
     ...data,
   });
 });
 
-publicRouter.get('/portal/:slug/openapi.json', (req, res) => {
-  const { org, services, flows, gatewayBase } = portalData(req.params.slug);
+publicRouter.get('/portal/:slug/openapi.json', async (req, res) => {
+  const { org, services, flows, gatewayBase } = await portalData(req.params.slug);
   const paths: Record<string, any> = {};
   for (const s of services) {
     for (const r of s.routes) {

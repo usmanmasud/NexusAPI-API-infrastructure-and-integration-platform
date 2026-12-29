@@ -39,12 +39,12 @@ const createSchema = z.object({
   expiresInDays: z.number().int().min(1).max(3650).nullable().optional(),
 });
 
-router.get('/', requireAuth('admin'), (req, res) => {
-  const rows = all('SELECT * FROM api_keys WHERE org_id = ? ORDER BY revoked_at IS NOT NULL, created_at DESC', orgId(req));
+router.get('/', requireAuth('admin'), async (req, res) => {
+  const rows = await all('SELECT * FROM api_keys WHERE org_id = ? ORDER BY revoked_at IS NOT NULL, created_at DESC', orgId(req));
   res.json({ data: rows.map(publicKey) });
 });
 
-router.post('/', requireAuth('admin'), (req, res) => {
+router.post('/', requireAuth('admin'), async (req, res) => {
   const body = createSchema.parse(req.body);
   const { secret, prefix, hash } = generateKey(body.environment);
   const row = {
@@ -61,16 +61,16 @@ router.post('/', requireAuth('admin'), (req, res) => {
     created_by: req.auth!.type === 'user' ? req.auth!.user.id : req.auth!.key.id,
     created_at: Date.now(),
   };
-  insert('api_keys', row);
-  audit(req, 'api_key.created', row.id, { name: row.name, scopes: body.scopes });
+  await insert('api_keys', row);
+  await audit(req, 'api_key.created', row.id, { name: row.name, scopes: body.scopes });
   res.status(201).json({ key: publicKey(row), secret });
 });
 
-router.patch('/:id', requireAuth('admin'), (req, res) => {
+router.patch('/:id', requireAuth('admin'), async (req, res) => {
   const body = createSchema.pick({ name: true, scopes: true, allowedServices: true, rateLimitPerMin: true }).partial().parse(req.body);
-  const key = one('SELECT * FROM api_keys WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
+  const key = await one('SELECT * FROM api_keys WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
   if (!key) throw notFound('API key');
-  run(
+  await run(
     'UPDATE api_keys SET name = ?, scopes = ?, allowed_services = ?, rate_limit_per_min = ? WHERE id = ?',
     body.name ?? key.name,
     body.scopes ? JSON.stringify(body.scopes) : key.scopes,
@@ -78,22 +78,22 @@ router.patch('/:id', requireAuth('admin'), (req, res) => {
     body.rateLimitPerMin !== undefined ? body.rateLimitPerMin : key.rate_limit_per_min,
     key.id,
   );
-  audit(req, 'api_key.updated', key.id, body);
-  res.json({ key: publicKey(one('SELECT * FROM api_keys WHERE id = ?', key.id)) });
+  await audit(req, 'api_key.updated', key.id, body);
+  res.json({ key: publicKey(await one('SELECT * FROM api_keys WHERE id = ?', key.id)) });
 });
 
-router.post('/:id/roll', requireAuth('admin'), (req, res) => {
-  const key = one('SELECT * FROM api_keys WHERE id = ? AND org_id = ? AND revoked_at IS NULL', req.params.id, orgId(req));
+router.post('/:id/roll', requireAuth('admin'), async (req, res) => {
+  const key = await one('SELECT * FROM api_keys WHERE id = ? AND org_id = ? AND revoked_at IS NULL', req.params.id, orgId(req));
   if (!key) throw notFound('API key');
   const { secret, prefix, hash } = generateKey(key.environment);
-  run('UPDATE api_keys SET key_hash = ?, prefix = ? WHERE id = ?', hash, prefix, key.id);
-  audit(req, 'api_key.rolled', key.id);
+  await run('UPDATE api_keys SET key_hash = ?, prefix = ? WHERE id = ?', hash, prefix, key.id);
+  await audit(req, 'api_key.rolled', key.id);
   res.json({ key: publicKey({ ...key, prefix }), secret });
 });
 
-router.delete('/:id', requireAuth('admin'), (req, res) => {
-  const r = run('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND org_id = ? AND revoked_at IS NULL', Date.now(), req.params.id, orgId(req));
+router.delete('/:id', requireAuth('admin'), async (req, res) => {
+  const r = await run('UPDATE api_keys SET revoked_at = ? WHERE id = ? AND org_id = ? AND revoked_at IS NULL', Date.now(), req.params.id, orgId(req));
   if (!Number(r.changes)) throw notFound('API key');
-  audit(req, 'api_key.revoked', req.params.id);
+  await audit(req, 'api_key.revoked', req.params.id);
   res.status(204).end();
 });

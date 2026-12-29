@@ -39,17 +39,17 @@ const schema = z.object({
   expectedStatus: z.number().int().min(100).max(599).default(200),
 });
 
-function getMonitor(req: any): MonitorRow {
-  const m = one<MonitorRow>('SELECT * FROM monitors WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
+async function getMonitor(req: any): Promise<MonitorRow> {
+  const m = await one<MonitorRow>('SELECT * FROM monitors WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
   if (!m) throw notFound('Monitor');
   return m;
 }
 
 /** Last N checks bucketed for an uptime bar (one bucket per hour over 24h by default). */
-function uptimeBars(monitorId: string, buckets = 24, bucketMs = 3_600_000) {
+async function uptimeBars(monitorId: string, buckets = 24, bucketMs = 3_600_000) {
   const end = Date.now();
   const start = end - buckets * bucketMs;
-  const rows = all<{ b: number; total: number; ok: number }>(
+  const rows = await all<{ b: number; total: number; ok: number }>(
     'SELECT CAST((created_at - ?) / ? AS INTEGER) AS b, COUNT(*) AS total, SUM(ok) AS ok FROM monitor_checks WHERE monitor_id = ? AND created_at >= ? GROUP BY b',
     start, bucketMs, monitorId, start,
   );
@@ -60,15 +60,18 @@ function uptimeBars(monitorId: string, buckets = 24, bucketMs = 3_600_000) {
   });
 }
 
-router.get('/', requireAuth('read'), (req, res) => {
-  const rows = all('SELECT * FROM monitors WHERE org_id = ? ORDER BY created_at', orgId(req));
-  res.json({ data: rows.map((m) => publicMonitor(m, { uptime24h: uptime(m.id, Date.now() - DAY).uptime, bars: uptimeBars(m.id) })) });
+router.get('/', requireAuth('read'), async (req, res) => {
+  const rows = await all('SELECT * FROM monitors WHERE org_id = ? ORDER BY created_at', orgId(req));
+  const data = await Promise.all(
+    rows.map(async (m) => publicMonitor(m, { uptime24h: (await uptime(m.id, Date.now() - DAY)).uptime, bars: await uptimeBars(m.id) })),
+  );
+  res.json({ data });
 });
 
-router.post('/', requireAuth('write'), (req, res) => {
+router.post('/', requireAuth('write'), async (req, res) => {
   const body = schema.parse(req.body);
   const limit = getPlan(req.auth!.org.plan).limits.monitors;
-  const count = one<{ n: number }>('SELECT COUNT(*) AS n FROM monitors WHERE org_id = ?', orgId(req))!.n;
+  const count = (await one<{ n: number }>('SELECT COUNT(*) AS n FROM monitors WHERE org_id = ?', orgId(req)))!.n;
   if (limit !== null && count >= limit) throw paymentRequired(`Your plan allows up to ${limit} monitors. Upgrade to add more.`);
   const row = {
     id: newId('mon'),
@@ -82,40 +85,40 @@ router.post('/', requireAuth('write'), (req, res) => {
     expected_status: body.expectedStatus,
     created_at: Date.now(),
   };
-  insert('monitors', row);
-  audit(req, 'monitor.created', row.id, { name: row.name, url: row.url });
+  await insert('monitors', row);
+  await audit(req, 'monitor.created', row.id, { name: row.name, url: row.url });
   res.status(201).json({ monitor: publicMonitor({ ...row, status: 'pending', paused: 0 }) });
 });
 
-router.get('/incidents', requireAuth('read'), (req, res) => {
-  const rows = all(
+router.get('/incidents', requireAuth('read'), async (req, res) => {
+  const rows = await all(
     'SELECT i.*, m.name AS monitor_name FROM incidents i JOIN monitors m ON m.id = i.monitor_id WHERE i.org_id = ? ORDER BY i.started_at DESC LIMIT 100',
     orgId(req),
   );
   res.json({ data: rows.map((i) => ({ id: i.id, monitorId: i.monitor_id, monitorName: i.monitor_name, cause: i.cause, startedAt: i.started_at, resolvedAt: i.resolved_at })) });
 });
 
-router.get('/:id', requireAuth('read'), (req, res) => {
-  const m = getMonitor(req);
-  const checks = all('SELECT * FROM monitor_checks WHERE monitor_id = ? ORDER BY created_at DESC LIMIT 100', m.id).map((c) => ({
+router.get('/:id', requireAuth('read'), async (req, res) => {
+  const m = await getMonitor(req);
+  const checks = (await all('SELECT * FROM monitor_checks WHERE monitor_id = ? ORDER BY created_at DESC LIMIT 100', m.id)).map((c) => ({
     id: c.id, ok: !!c.ok, statusCode: c.status_code, latencyMs: c.latency_ms, error: c.error, createdAt: c.created_at,
   }));
-  const incidents = all('SELECT * FROM incidents WHERE monitor_id = ? ORDER BY started_at DESC LIMIT 20', m.id).map((i) => ({
+  const incidents = (await all('SELECT * FROM incidents WHERE monitor_id = ? ORDER BY started_at DESC LIMIT 20', m.id)).map((i) => ({
     id: i.id, cause: i.cause, startedAt: i.started_at, resolvedAt: i.resolved_at,
   }));
   res.json({
     monitor: publicMonitor(m),
-    uptime: { h24: uptime(m.id, Date.now() - DAY), d7: uptime(m.id, Date.now() - 7 * DAY), d30: uptime(m.id, Date.now() - 30 * DAY) },
-    bars: uptimeBars(m.id, 48, 30 * 60_000),
+    uptime: { h24: await uptime(m.id, Date.now() - DAY), d7: await uptime(m.id, Date.now() - 7 * DAY), d30: await uptime(m.id, Date.now() - 30 * DAY) },
+    bars: await uptimeBars(m.id, 48, 30 * 60_000),
     checks,
     incidents,
   });
 });
 
-router.patch('/:id', requireAuth('write'), (req, res) => {
-  const m = getMonitor(req);
+router.patch('/:id', requireAuth('write'), async (req, res) => {
+  const m = await getMonitor(req);
   const body = schema.partial().extend({ paused: z.boolean().optional() }).parse(req.body);
-  run(
+  await run(
     'UPDATE monitors SET name = ?, url = ?, method = ?, headers = ?, interval_sec = ?, timeout_ms = ?, expected_status = ?, paused = ? WHERE id = ?',
     body.name ?? m.name,
     body.url ?? m.url,
@@ -127,19 +130,19 @@ router.patch('/:id', requireAuth('write'), (req, res) => {
     body.paused ?? !!m.paused,
     m.id,
   );
-  audit(req, 'monitor.updated', m.id, body);
-  res.json({ monitor: publicMonitor(one('SELECT * FROM monitors WHERE id = ?', m.id)) });
+  await audit(req, 'monitor.updated', m.id, body);
+  res.json({ monitor: publicMonitor(await one('SELECT * FROM monitors WHERE id = ?', m.id)) });
 });
 
-router.delete('/:id', requireAuth('write'), (req, res) => {
-  const m = getMonitor(req);
-  run('DELETE FROM monitors WHERE id = ?', m.id);
-  audit(req, 'monitor.deleted', m.id, { name: m.name });
+router.delete('/:id', requireAuth('write'), async (req, res) => {
+  const m = await getMonitor(req);
+  await run('DELETE FROM monitors WHERE id = ?', m.id);
+  await audit(req, 'monitor.deleted', m.id, { name: m.name });
   res.status(204).end();
 });
 
 router.post('/:id/check', requireAuth('write'), async (req, res) => {
-  const m = getMonitor(req);
+  const m = await getMonitor(req);
   const result = await runCheck(m);
-  res.json({ result, monitor: publicMonitor(one('SELECT * FROM monitors WHERE id = ?', m.id)) });
+  res.json({ result, monitor: publicMonitor(await one('SELECT * FROM monitors WHERE id = ?', m.id)) });
 });

@@ -5,10 +5,11 @@
  *   npm run seed -- --reset -> delete the demo org/user first
  */
 import { config } from './config.ts';
-import { db, insert, one, run, tx } from './db.ts';
+import { all, closeDb, initDb, insert, insertMany, one, run, tx } from './db.ts';
 import { encrypt, hashPassword } from './lib/crypto.ts';
 import { newId } from './lib/ids.ts';
 import { incrementUsage } from './lib/usage.ts';
+import { flushWrites } from './lib/writeBuffer.ts';
 import { generateKey } from './routes/apiKeys.ts';
 import { createOrg } from './routes/auth.ts';
 import { generateSecret } from './services/webhooks.ts';
@@ -17,21 +18,24 @@ const DEMO_EMAIL = 'demo@nexusapi.dev';
 const DEMO_PASSWORD = 'demo12345';
 const base = config.publicUrl;
 
+await initDb();
+
 if (process.argv.includes('--reset')) {
-  const user = one('SELECT id FROM users WHERE email = ?', DEMO_EMAIL);
+  const user = await one('SELECT id FROM users WHERE email = ?', DEMO_EMAIL);
   if (user) {
-    for (const m of db.prepare("SELECT org_id FROM memberships WHERE user_id = ? AND role = 'owner'").all(user.id) as any[]) {
-      run('DELETE FROM request_logs WHERE org_id = ?', m.org_id);
-      run('DELETE FROM usage_daily WHERE org_id = ?', m.org_id);
-      run('DELETE FROM orgs WHERE id = ?', m.org_id);
+    for (const m of await all("SELECT org_id FROM memberships WHERE user_id = ? AND role = 'owner'", user.id)) {
+      await run('DELETE FROM request_logs WHERE org_id = ?', m.org_id);
+      await run('DELETE FROM usage_daily WHERE org_id = ?', m.org_id);
+      await run('DELETE FROM orgs WHERE id = ?', m.org_id);
     }
-    run('DELETE FROM users WHERE id = ?', user.id);
+    await run('DELETE FROM users WHERE id = ?', user.id);
     console.log('Removed existing demo data');
   }
 }
 
-if (one('SELECT 1 FROM users WHERE email = ?', DEMO_EMAIL)) {
+if (await one('SELECT 1 FROM users WHERE email = ?', DEMO_EMAIL)) {
   console.log(`Demo user already exists. Log in with ${DEMO_EMAIL} / ${DEMO_PASSWORD} (use --reset to recreate).`);
+  await closeDb();
   process.exit(0);
 }
 
@@ -41,11 +45,11 @@ const D = 24 * H;
 const rand = (min: number, max: number) => min + Math.random() * (max - min);
 const pick = <T>(arr: T[]): T => arr[Math.floor(Math.random() * arr.length)];
 
-const result = tx(() => {
+const result = await tx(async () => {
   const userId = newId('usr');
-  insert('users', { id: userId, email: DEMO_EMAIL, name: 'Demo Admin', password_hash: hashPassword(DEMO_PASSWORD), created_at: now - 30 * D });
-  const org = createOrg('Acme Pay', userId, 'billing@acmepay.example');
-  run(
+  await insert('users', { id: userId, email: DEMO_EMAIL, name: 'Demo Admin', password_hash: hashPassword(DEMO_PASSWORD), created_at: now - 30 * D });
+  const org = await createOrg('Acme Pay', userId, 'billing@acmepay.example');
+  await run(
     "UPDATE orgs SET plan = 'growth', portal_title = ?, portal_description = ?, portal_accent = ?, created_at = ? WHERE id = ?",
     'Acme Pay Developers',
     'Accept payments, verify customers and sync inventory with the Acme Pay platform. All APIs are served through a single, secure gateway with API-key authentication and signed webhooks.',
@@ -84,14 +88,14 @@ const result = tx(() => {
   for (const s of services) {
     const id = newId('svc');
     serviceIds[s.slug] = id;
-    insert('services', {
+    await insert('services', {
       id, org_id: org.id, name: s.name, slug: s.slug, description: s.description, base_url: s.base_url,
       auth_type: s.auth_type, auth_name: (s as any).auth_name ?? null, auth_value_enc: (s as any).auth_value_enc ?? null,
       timeout_ms: 10_000, retries: 1, rate_limit_per_min: s.rate_limit_per_min, strict_routes: s.strict_routes,
       is_public: 1, enabled: 1, created_at: now - 28 * D, updated_at: now - 2 * D,
     });
     for (const [method, path, summary, reqEx, resEx] of s.routes) {
-      insert('routes', { id: newId('rte'), service_id: id, org_id: org.id, method, path, summary, description: '', request_example: reqEx, response_example: resEx, created_at: now - 28 * D });
+      await insert('routes', { id: newId('rte'), service_id: id, org_id: org.id, method, path, summary, description: '', request_example: reqEx, response_example: resEx, created_at: now - 28 * D });
     }
   }
 
@@ -117,7 +121,7 @@ const result = tx(() => {
     },
   ];
   for (const f of flows) {
-    insert('flows', { id: newId('flw'), org_id: org.id, name: f.name, slug: f.slug, description: f.description, method: f.method, steps: JSON.stringify(f.steps), response_template: JSON.stringify(f.response), enabled: 1, created_at: now - 20 * D, updated_at: now - 3 * D });
+    await insert('flows', { id: newId('flw'), org_id: org.id, name: f.name, slug: f.slug, description: f.description, method: f.method, steps: JSON.stringify(f.steps), response_template: JSON.stringify(f.response), enabled: 1, created_at: now - 20 * D, updated_at: now - 3 * D });
   }
 
   // ---- API keys ----
@@ -133,7 +137,7 @@ const result = tx(() => {
     if (i === 0) primarySecret = g.secret;
     const id = newId('key');
     keyIds.push(id);
-    insert('api_keys', { id, org_id: org.id, name: k.name, prefix: g.prefix, key_hash: g.hash, environment: 'live', scopes: JSON.stringify(k.scopes), rate_limit_per_min: k.rate, last_used_at: now - rand(0, H), created_by: userId, created_at: now - (25 - i * 5) * D });
+    await insert('api_keys', { id, org_id: org.id, name: k.name, prefix: g.prefix, key_hash: g.hash, environment: 'live', scopes: JSON.stringify(k.scopes), rate_limit_per_min: k.rate, last_used_at: now - rand(0, H), created_by: userId, created_at: now - (25 - i * 5) * D });
   }
 
   // ---- Event types, endpoints, sources ----
@@ -145,16 +149,16 @@ const result = tx(() => {
     ['payout.completed', 'Funds were settled to a bank account.', { id: 'po_12', amount: 1250000, bank: 'GTB' }],
   ];
   for (const [name, description, example] of eventTypes) {
-    insert('event_types', { id: newId('evt'), org_id: org.id, name, description, example: JSON.stringify(example), created_at: now - 25 * D });
+    await insert('event_types', { id: newId('evt'), org_id: org.id, name, description, example: JSON.stringify(example), created_at: now - 25 * D });
   }
   const endpoints = [
     { id: newId('ep'), url: `${base}/mock/receiver`, description: 'Ledger service (all events)', types: ['*'] },
     { id: newId('ep'), url: `${base}/mock/flaky`, description: 'Risk engine (payments only, flaky)', types: ['payment.*'] },
   ];
   for (const e of endpoints) {
-    insert('webhook_endpoints', { id: e.id, org_id: org.id, url: e.url, description: e.description, secret_enc: encrypt(generateSecret()), event_types: JSON.stringify(e.types), headers: '{}', enabled: 1, created_at: now - 24 * D, updated_at: now - 24 * D });
+    await insert('webhook_endpoints', { id: e.id, org_id: org.id, url: e.url, description: e.description, secret_enc: encrypt(generateSecret()), event_types: JSON.stringify(e.types), headers: '{}', enabled: 1, created_at: now - 24 * D, updated_at: now - 24 * D });
   }
-  insert('sources', { id: newId('src'), org_id: org.id, name: 'Card processor callbacks', token: `in_demo${newId('x').slice(2, 26)}`, event_type: 'processor.callback', verify_type: 'hmac_sha256_hex', verify_header: 'x-signature', verify_secret_enc: encrypt('processor_shared_secret'), enabled: 1, received_count: 0, created_at: now - 10 * D });
+  await insert('sources', { id: newId('src'), org_id: org.id, name: 'Card processor callbacks', token: `in_demo${newId('x').slice(2, 26)}`, event_type: 'processor.callback', verify_type: 'hmac_sha256_hex', verify_header: 'x-signature', verify_secret_enc: encrypt('processor_shared_secret'), enabled: 1, received_count: 0, created_at: now - 10 * D });
 
   // ---- Monitors ----
   const monitors = [
@@ -164,13 +168,13 @@ const result = tx(() => {
   ];
   for (const m of monitors) {
     const id = newId('mon');
-    insert('monitors', { id, org_id: org.id, name: m.name, url: m.url, method: 'GET', headers: '{}', interval_sec: 60, timeout_ms: 10_000, expected_status: 200, status: 'up', paused: m.paused ?? 0, consecutive_failures: 0, last_checked_at: now - 30_000, last_latency_ms: Math.round(rand(20, 120)), created_at: now - 14 * D });
+    await insert('monitors', { id, org_id: org.id, name: m.name, url: m.url, method: 'GET', headers: '{}', interval_sec: 60, timeout_ms: 10_000, expected_status: 200, status: 'up', paused: m.paused ?? 0, consecutive_failures: 0, last_checked_at: now - 30_000, last_latency_ms: Math.round(rand(20, 120)), created_at: now - 14 * D });
     for (let t = now - 24 * H; t < now; t += 5 * 60_000) {
       const ok = Math.random() >= m.failRate;
-      insert('monitor_checks', { id: newId('chk'), monitor_id: id, org_id: org.id, ok: ok ? 1 : 0, status_code: ok ? 200 : 503, latency_ms: Math.round(rand(15, 140)), error: ok ? null : 'Expected HTTP 200, got 503', created_at: t });
+      await insert('monitor_checks', { id: newId('chk'), monitor_id: id, org_id: org.id, ok: ok ? 1 : 0, status_code: ok ? 200 : 503, latency_ms: Math.round(rand(15, 140)), error: ok ? null : 'Expected HTTP 200, got 503', created_at: t });
     }
     if (m.failRate > 0 && m.failRate < 0.5) {
-      insert('incidents', { id: newId('inc'), org_id: org.id, monitor_id: id, cause: 'Expected HTTP 200, got 503', started_at: now - 9 * H, resolved_at: now - 9 * H + 7 * 60_000 });
+      await insert('incidents', { id: newId('inc'), org_id: org.id, monitor_id: id, cause: 'Expected HTTP 200, got 503', started_at: now - 9 * H, resolved_at: now - 9 * H + 7 * 60_000 });
     }
   }
 
@@ -182,6 +186,7 @@ const result = tx(() => {
   };
   const weights = [['payments', 0.62], ['inventory', 0.28], ['kyc', 0.1]] as const;
   let total = 0;
+  const logRows: Record<string, any>[] = [];
   for (let t = now - 7 * D; t < now; t += 10 * 60_000) {
     const hour = new Date(t).getUTCHours();
     const diurnal = 0.35 + 0.65 * Math.sin(((hour - 6) / 24) * Math.PI * 2) ** 2;
@@ -195,7 +200,7 @@ const result = tx(() => {
       const status = roll < 0.012 ? pick([500, 502, 503, 504]) : roll < 0.05 ? pick([400, 401, 404, 422, 429]) : method === 'POST' ? 201 : 200;
       const upstream = Math.round(svc === 'kyc' ? rand(140, 420) : rand(14, 160) * (Math.random() < 0.05 ? 4 : 1));
       const ts = Math.round(t + rand(0, 10 * 60_000));
-      insert('request_logs', {
+      logRows.push({
         id: newId('req'), org_id: org.id, kind: 'service', target_id: serviceIds[svc], target_slug: svc,
         api_key_id: pick([keyIds[0], keyIds[0], keyIds[1], keyIds[2]]), method, path: `/${svc}${path}`, status,
         latency_ms: upstream + Math.round(rand(2, 9)), upstream_latency_ms: upstream, req_bytes: method === 'POST' ? 120 : 0,
@@ -208,19 +213,21 @@ const result = tx(() => {
     // A few flow invocations
     if (Math.random() < 0.6) {
       const ts = Math.round(t + rand(0, 10 * 60_000));
-      insert('request_logs', { id: newId('req'), org_id: org.id, kind: 'flow', target_id: null, target_slug: 'flows/customer-overview', api_key_id: keyIds[2], method: 'GET', path: '/flows/customer-overview?id=cus_1001', status: 200, latency_ms: Math.round(rand(60, 220)), req_bytes: 0, res_bytes: 1800, ip: '203.0.113.9', user_agent: 'AcmeMobile/5.1 (iOS)', created_at: ts });
+      logRows.push({ id: newId('req'), org_id: org.id, kind: 'flow', target_id: null, target_slug: 'flows/customer-overview', api_key_id: keyIds[2], method: 'GET', path: '/flows/customer-overview?id=cus_1001', status: 200, latency_ms: Math.round(rand(60, 220)), upstream_latency_ms: null, req_bytes: 0, res_bytes: 1800, ip: '203.0.113.9', user_agent: 'AcmeMobile/5.1 (iOS)', error: null, created_at: ts });
       incrementUsage(org.id, 'api_requests', 1, ts);
       total++;
     }
   }
+
+  await insertMany('request_logs', logRows);
 
   // ---- Webhook history ----
   let messages = 0;
   for (let t = now - 3 * D; t < now - 5 * 60_000; t += rand(8, 25) * 60_000) {
     const [type, , example] = pick(eventTypes);
     const msgId = newId('msg');
-    insert('messages', { id: msgId, org_id: org.id, event_type: type, payload: JSON.stringify(example), created_at: Math.round(t) });
-    incrementUsage(org.id, 'webhook_messages', 1, t);
+    await insert('messages', { id: msgId, org_id: org.id, event_type: type, payload: JSON.stringify(example), created_at: Math.round(t) });
+    incrementUsage(org.id, 'webhook_messages', 1, Math.round(t));
     messages++;
     for (const e of endpoints) {
       if (e.types[0] !== '*' && !type.startsWith('payment.')) continue;
@@ -228,10 +235,10 @@ const result = tx(() => {
       const dId = newId('dlv');
       const attempts = fails ? (Math.random() < 0.5 ? 3 : 9) : Math.random() < 0.1 ? 2 : 1;
       const finalOk = !fails || attempts === 3;
-      insert('deliveries', { id: dId, org_id: org.id, message_id: msgId, endpoint_id: e.id, status: finalOk ? 'success' : 'failed', attempts, next_attempt_at: null, last_status_code: finalOk ? 200 : 500, last_error: finalOk ? null : 'Endpoint responded with HTTP 500', created_at: Math.round(t), updated_at: Math.round(t + attempts * 60_000), completed_at: Math.round(t + attempts * 60_000) });
+      await insert('deliveries', { id: dId, org_id: org.id, message_id: msgId, endpoint_id: e.id, status: finalOk ? 'success' : 'failed', attempts, next_attempt_at: null, last_status_code: finalOk ? 200 : 500, last_error: finalOk ? null : 'Endpoint responded with HTTP 500', created_at: Math.round(t), updated_at: Math.round(t + attempts * 60_000), completed_at: Math.round(t + attempts * 60_000) });
       for (let a = 1; a <= attempts; a++) {
         const ok = finalOk && a === attempts;
-        insert('delivery_attempts', { id: newId('att'), delivery_id: dId, org_id: org.id, attempt_no: a, status_code: ok ? 200 : 500, response_body: ok ? '{"ok":true}' : '{"error":"random failure"}', error: ok ? null : 'Endpoint responded with HTTP 500', latency_ms: Math.round(rand(20, 200)), created_at: Math.round(t + (a - 1) * 60_000) });
+        await insert('delivery_attempts', { id: newId('att'), delivery_id: dId, org_id: org.id, attempt_no: a, status_code: ok ? 200 : 500, response_body: ok ? '{"ok":true}' : '{"error":"random failure"}', error: ok ? null : 'Endpoint responded with HTTP 500', latency_ms: Math.round(rand(20, 200)), created_at: Math.round(t + (a - 1) * 60_000) });
       }
     }
   }
@@ -241,12 +248,14 @@ const result = tx(() => {
     ['service.created', 'Payments API'], ['service.created', 'Inventory API'], ['api_key.created', 'Production backend'],
     ['webhook_endpoint.created', 'Ledger service'], ['flow.created', 'Customer overview'], ['billing.plan_changed', 'growth'],
   ];
-  actions.forEach(([action, target], i) => {
-    insert('audit_logs', { id: newId('aud'), org_id: org.id, actor_type: 'user', actor_id: userId, actor_label: DEMO_EMAIL, action, target, metadata: null, ip: '127.0.0.1', created_at: now - (25 - i * 3) * D });
-  });
+  for (const [i, [action, target]] of actions.entries()) {
+    await insert('audit_logs', { id: newId('aud'), org_id: org.id, actor_type: 'user', actor_id: userId, actor_label: DEMO_EMAIL, action, target, metadata: null, ip: '127.0.0.1', created_at: now - (25 - i * 3) * D });
+  }
 
   return { org, primarySecret, total, messages };
 });
+await flushWrites();
+await closeDb();
 
 console.log(`
 ✔ Demo workspace created: ${result.org.name} (${result.org.slug})

@@ -15,17 +15,17 @@ const RANGES = {
 
 const TRAFFIC = "kind IN ('service', 'flow')";
 
-function percentile(org: string, since: number, p: number, total: number, extra = '', params: unknown[] = []): number | null {
+async function percentile(org: string, since: number, p: number, total: number, extra = '', params: unknown[] = []): Promise<number | null> {
   if (!total) return null;
   const offset = Math.min(total - 1, Math.floor(total * p));
-  const row = one<{ latency_ms: number }>(
+  const row = await one<{ latency_ms: number }>(
     `SELECT latency_ms FROM request_logs WHERE org_id = ? AND created_at >= ? AND ${TRAFFIC} ${extra} ORDER BY latency_ms LIMIT 1 OFFSET ?`,
     org, since, ...(params as any[]), offset,
   );
   return row?.latency_ms ?? null;
 }
 
-router.get('/metrics/overview', requireAuth('read'), (req, res) => {
+router.get('/metrics/overview', requireAuth('read'), async (req, res) => {
   const q = z.object({ range: z.enum(['1h', '24h', '7d', '30d']).default('24h'), serviceId: z.string().optional() }).parse(req.query);
   const { span, bucket } = RANGES[q.range];
   const org = orgId(req);
@@ -34,21 +34,21 @@ router.get('/metrics/overview', requireAuth('read'), (req, res) => {
   const filter = q.serviceId ? 'AND target_id = ?' : '';
   const fparams = q.serviceId ? [q.serviceId] : [];
 
-  const totals = one(
-    `SELECT COUNT(*) AS requests, SUM(status >= 500) AS errors, SUM(status >= 400 AND status < 500) AS client_errors,
+  const totals = (await one(
+    `SELECT COUNT(*) AS requests, SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS errors, SUM(CASE WHEN status >= 400 AND status < 500 THEN 1 ELSE 0 END) AS client_errors,
             AVG(latency_ms) AS avg_latency, SUM(res_bytes) AS bytes_out, COUNT(DISTINCT api_key_id) AS consumers
        FROM request_logs WHERE org_id = ? AND created_at >= ? AND ${TRAFFIC} ${filter}`,
     org, start, ...fparams,
-  )!;
-  const prev = one(
-    `SELECT COUNT(*) AS requests, SUM(status >= 500) AS errors FROM request_logs
+  ))!;
+  const prev = (await one(
+    `SELECT COUNT(*) AS requests, SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS errors FROM request_logs
       WHERE org_id = ? AND created_at >= ? AND created_at < ? AND ${TRAFFIC} ${filter}`,
     org, start - span, start, ...fparams,
-  )!;
+  ))!;
 
-  const series = all(
-    `SELECT CAST((created_at - ?) / ? AS INTEGER) AS b, COUNT(*) AS requests, SUM(status >= 500) AS errors,
-            SUM(status >= 400 AND status < 500) AS client_errors, AVG(latency_ms) AS avg_latency
+  const series = await all(
+    `SELECT CAST((created_at - ?) / ? AS INTEGER) AS b, COUNT(*) AS requests, SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS errors,
+            SUM(CASE WHEN status >= 400 AND status < 500 THEN 1 ELSE 0 END) AS client_errors, AVG(latency_ms) AS avg_latency
        FROM request_logs WHERE org_id = ? AND created_at >= ? AND ${TRAFFIC} ${filter} GROUP BY b`,
     start, bucket, org, start, ...fparams,
   );
@@ -65,36 +65,36 @@ router.get('/metrics/overview', requireAuth('read'), (req, res) => {
     };
   });
 
-  const byService = all(
-    `SELECT target_slug AS name, kind, COUNT(*) AS requests, SUM(status >= 500) AS errors, AVG(latency_ms) AS avg_latency
+  const byService = (await all(
+    `SELECT target_slug AS name, kind, COUNT(*) AS requests, SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS errors, AVG(latency_ms) AS avg_latency
        FROM request_logs WHERE org_id = ? AND created_at >= ? AND ${TRAFFIC} GROUP BY target_slug, kind ORDER BY requests DESC LIMIT 10`,
     org, start,
-  ).map((r) => ({ name: r.name, kind: r.kind, requests: r.requests, errors: r.errors, avgLatencyMs: Math.round(r.avg_latency) }));
+  )).map((r) => ({ name: r.name, kind: r.kind, requests: r.requests, errors: r.errors, avgLatencyMs: Math.round(r.avg_latency) }));
 
-  const byStatus = all(
+  const byStatus = await all(
     `SELECT status, COUNT(*) AS count FROM request_logs WHERE org_id = ? AND created_at >= ? AND ${TRAFFIC} ${filter}
       GROUP BY status ORDER BY count DESC LIMIT 12`,
     org, start, ...fparams,
   );
 
-  const byConsumer = all(
+  const byConsumer = await all(
     `SELECT l.api_key_id AS id, k.name, k.prefix, COUNT(*) AS requests FROM request_logs l LEFT JOIN api_keys k ON k.id = l.api_key_id
       WHERE l.org_id = ? AND l.created_at >= ? AND l.kind IN ('service', 'flow') AND l.api_key_id IS NOT NULL
-      GROUP BY l.api_key_id ORDER BY requests DESC LIMIT 5`,
+      GROUP BY l.api_key_id, k.name, k.prefix ORDER BY requests DESC LIMIT 5`,
     org, start,
   );
 
-  const webhooks = one(
-    `SELECT COUNT(*) AS total, SUM(status = 'success') AS success, SUM(status = 'failed') AS failed,
-            SUM(status IN ('pending', 'retrying')) AS pending
+  const webhooks = (await one(
+    `SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS success, SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+            SUM(CASE WHEN status IN ('pending', 'retrying') THEN 1 ELSE 0 END) AS pending
        FROM deliveries WHERE org_id = ? AND created_at >= ?`,
     org, start,
-  )!;
-  const events = one<{ n: number }>('SELECT COUNT(*) AS n FROM messages WHERE org_id = ? AND created_at >= ?', org, start)!.n;
-  const monitors = one(
-    `SELECT COUNT(*) AS total, SUM(status = 'up' AND paused = 0) AS up, SUM(status = 'down' AND paused = 0) AS down FROM monitors WHERE org_id = ?`,
+  ))!;
+  const events = (await one<{ n: number }>('SELECT COUNT(*) AS n FROM messages WHERE org_id = ? AND created_at >= ?', org, start))!.n;
+  const monitors = (await one(
+    `SELECT COUNT(*) AS total, SUM(CASE WHEN status = 'up' AND paused = 0 THEN 1 ELSE 0 END) AS up, SUM(CASE WHEN status = 'down' AND paused = 0 THEN 1 ELSE 0 END) AS down FROM monitors WHERE org_id = ?`,
     org,
-  )!;
+  ))!;
 
   const total = totals.requests ?? 0;
   const done = (webhooks.success ?? 0) + (webhooks.failed ?? 0);
@@ -106,9 +106,9 @@ router.get('/metrics/overview', requireAuth('read'), (req, res) => {
       clientErrors: totals.client_errors ?? 0,
       errorRate: total ? Math.round(((totals.errors ?? 0) / total) * 10000) / 100 : 0,
       avgLatencyMs: totals.avg_latency ? Math.round(totals.avg_latency) : null,
-      p50LatencyMs: percentile(org, start, 0.5, total, filter, fparams),
-      p95LatencyMs: percentile(org, start, 0.95, total, filter, fparams),
-      p99LatencyMs: percentile(org, start, 0.99, total, filter, fparams),
+      p50LatencyMs: await percentile(org, start, 0.5, total, filter, fparams),
+      p95LatencyMs: await percentile(org, start, 0.95, total, filter, fparams),
+      p99LatencyMs: await percentile(org, start, 0.99, total, filter, fparams),
       bytesOut: totals.bytes_out ?? 0,
       consumers: totals.consumers ?? 0,
       previousRequests: prev.requests ?? 0,
@@ -132,7 +132,7 @@ router.get('/metrics/overview', requireAuth('read'), (req, res) => {
 
 // ---------- Request logs ----------
 
-router.get('/logs', requireAuth('read'), (req, res) => {
+router.get('/logs', requireAuth('read'), async (req, res) => {
   const q = z
     .object({
       limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -156,8 +156,8 @@ router.get('/logs', requireAuth('read'), (req, res) => {
   if (q.apiKeyId) (where.push('l.api_key_id = ?'), params.push(q.apiKeyId));
   if (q.method) (where.push('l.method = ?'), params.push(q.method.toUpperCase()));
   if (q.kind) (where.push('l.kind = ?'), params.push(q.kind));
-  if (q.search) (where.push('(l.path LIKE ? OR l.id = ?)'), params.push(`%${q.search.replace(/[%_]/g, '\\$&')}%`, q.search));
-  const rows = all(
+  if (q.search) (where.push("(LOWER(l.path) LIKE LOWER(?) ESCAPE '\\' OR l.id = ?)"), params.push(`%${q.search.replace(/[%_]/g, '\\$&')}%`, q.search));
+  const rows = await all(
     `SELECT l.*, k.name AS key_name, k.prefix AS key_prefix FROM request_logs l LEFT JOIN api_keys k ON k.id = l.api_key_id
       WHERE ${where.join(' AND ')} ORDER BY l.created_at DESC LIMIT ?`,
     ...params, q.limit + 1,
@@ -186,8 +186,8 @@ const publicLog = (l: any) => ({
   createdAt: l.created_at,
 });
 
-router.get('/logs/:id', requireAuth('read'), (req, res) => {
-  const l = one(
+router.get('/logs/:id', requireAuth('read'), async (req, res) => {
+  const l = await one(
     'SELECT l.*, k.name AS key_name, k.prefix AS key_prefix FROM request_logs l LEFT JOIN api_keys k ON k.id = l.api_key_id WHERE l.id = ? AND l.org_id = ?',
     req.params.id, orgId(req),
   );

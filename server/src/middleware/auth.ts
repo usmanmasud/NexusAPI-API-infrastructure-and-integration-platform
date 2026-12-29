@@ -4,6 +4,8 @@ import { all, insert, json, one, run } from '../db.ts';
 import { sha256 } from '../lib/crypto.ts';
 import { forbidden, unauthorized } from '../lib/errors.ts';
 import { newId, randomString } from '../lib/ids.ts';
+import { cache } from '../lib/cache.ts';
+import { touchKey } from '../lib/writeBuffer.ts';
 
 export type Role = 'owner' | 'admin' | 'developer' | 'viewer';
 export type Permission = 'read' | 'write' | 'admin' | 'billing' | 'owner' | 'events' | 'gateway';
@@ -89,10 +91,10 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
-export function createSession(res: Response, req: Request, userId: string) {
+export async function createSession(res: Response, req: Request, userId: string) {
   const token = randomString(48);
   const now = Date.now();
-  insert('sessions', {
+  await insert('sessions', {
     id: newId('ses'),
     user_id: userId,
     token_hash: sha256(token),
@@ -110,22 +112,32 @@ export function createSession(res: Response, req: Request, userId: string) {
   });
 }
 
-export function destroySession(req: Request, res: Response) {
-  if (req.sessionId) run('DELETE FROM sessions WHERE id = ?', req.sessionId);
+export async function destroySession(req: Request, res: Response) {
+  if (req.sessionId) await run('DELETE FROM sessions WHERE id = ?', req.sessionId);
   res.clearCookie(SESSION_COOKIE, { path: '/' });
 }
 
-/** Look up an API key from a raw secret. Returns null for unknown, revoked or expired keys. */
-export function findApiKey(secret: string): (KeyRow & { org: OrgRow }) | null {
-  const key = one<KeyRow & { expires_at: number | null; revoked_at: number | null }>(
-    'SELECT * FROM api_keys WHERE key_hash = ?',
-    sha256(secret),
+type FullKey = KeyRow & { expires_at: number | null; revoked_at: number | null };
+
+/**
+ * Look up an API key from a raw secret. Returns null for unknown, revoked or expired keys.
+ * Hot path: results are cached (tagged by org, so any change to the org's keys invalidates them).
+ */
+export async function findApiKey(secret: string): Promise<(KeyRow & { org: OrgRow }) | null> {
+  const hash = sha256(secret);
+  const found = await cache.wrap<(FullKey & { org: OrgRow }) | null>(
+    `key:${hash}`,
+    (v) => (v ? [`org:${v.org_id}`] : []),
+    async () => {
+      const key = await one<FullKey>('SELECT * FROM api_keys WHERE key_hash = ?', hash);
+      if (!key) return null;
+      const org = await one<OrgRow>('SELECT * FROM orgs WHERE id = ?', key.org_id);
+      return org ? { ...key, org } : null;
+    },
   );
-  if (!key || key.revoked_at || (key.expires_at && key.expires_at < Date.now())) return null;
-  const org = one<OrgRow>('SELECT * FROM orgs WHERE id = ?', key.org_id);
-  if (!org) return null;
-  run('UPDATE api_keys SET last_used_at = ? WHERE id = ?', Date.now(), key.id);
-  return { ...key, org };
+  if (!found || found.revoked_at || (found.expires_at && found.expires_at < Date.now())) return null;
+  touchKey(found.id);
+  return found;
 }
 
 export function extractApiKey(req: Request): string | null {
@@ -136,10 +148,10 @@ export function extractApiKey(req: Request): string | null {
   return null;
 }
 
-function sessionUser(req: Request): { user: UserRow; sessionId: string } | null {
+async function sessionUser(req: Request): Promise<{ user: UserRow; sessionId: string } | null> {
   const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!token) return null;
-  const row = one<UserRow & { session_id: string; expires_at: number }>(
+  const row = await one<UserRow & { session_id: string; expires_at: number }>(
     `SELECT u.id, u.email, u.name, u.created_at, s.id AS session_id, s.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
     sha256(token),
@@ -153,17 +165,17 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const allowedOrigins = new Set([config.appUrl, config.publicUrl]);
 
 /** Resolve the caller (API key or session cookie) and the active organization. */
-export function authenticate(req: Request, _res: Response, next: NextFunction) {
+export async function authenticate(req: Request, _res: Response, next: NextFunction) {
   const secret = extractApiKey(req);
   if (secret) {
-    const key = findApiKey(secret);
+    const key = await findApiKey(secret);
     if (!key) return next(unauthorized('Invalid, expired or revoked API key'));
     const { org, ...k } = key;
     req.auth = { type: 'key', key: k, org, scopes: json.parse<Scope[]>(k.scopes, []) };
     return next();
   }
 
-  const session = sessionUser(req);
+  const session = await sessionUser(req);
   if (!session) return next();
   // CSRF defence-in-depth for cookie-authenticated mutations (in addition to SameSite=Lax).
   if (!SAFE_METHODS.has(req.method)) {
@@ -173,7 +185,7 @@ export function authenticate(req: Request, _res: Response, next: NextFunction) {
   req.user = session.user;
   req.sessionId = session.sessionId;
 
-  const memberships = all<OrgRow & { role: Role }>(
+  const memberships = await all<OrgRow & { role: Role }>(
     `SELECT o.*, m.role FROM memberships m JOIN orgs o ON o.id = m.org_id
       WHERE m.user_id = ? ORDER BY m.created_at`,
     session.user.id,

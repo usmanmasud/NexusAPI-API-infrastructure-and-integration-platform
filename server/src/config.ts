@@ -33,7 +33,25 @@ export const config = {
     ? path.resolve(root, env.DATABASE_PATH)
     : path.join(root, 'data', 'nexus.db'),
   secret: resolveSecret(),
-  trustProxy: bool(env.TRUST_PROXY, false),
+  db: {
+    /** postgres://user:pass@host:5432/db enables the Postgres driver; empty uses SQLite at dbPath. */
+    url: env.DATABASE_URL ?? '',
+    poolSize: Number(env.DATABASE_POOL_SIZE ?? 20),
+    statementTimeoutMs: Number(env.DATABASE_STATEMENT_TIMEOUT_MS ?? 15_000),
+    ssl: bool(env.DATABASE_SSL, false),
+    sslRejectUnauthorized: bool(env.DATABASE_SSL_REJECT_UNAUTHORIZED, true),
+  },
+  /** redis://host:6379 enables distributed rate limiting, cache invalidation and instant worker wake-ups. */
+  redisUrl: env.REDIS_URL ?? '',
+  /** all = HTTP + background workers (default); web = HTTP only; worker = background workers only. */
+  role: (['web', 'worker', 'all'].includes(env.ROLE ?? '') ? env.ROLE : 'all') as 'web' | 'worker' | 'all',
+  /** Optional bearer token required to scrape /metrics. */
+  metricsToken: env.METRICS_TOKEN ?? '',
+  /** TTL for hot-path caches (API keys, services, routes, flows). Mutations invalidate immediately. */
+  cacheTtlMs: Number(env.CACHE_TTL_MS ?? 30_000),
+  /** Flush interval for buffered request logs and usage counters. */
+  flushIntervalMs: Number(env.FLUSH_INTERVAL_MS ?? 1000),
+  trustProxy: env.TRUST_PROXY && /^\d+$/.test(env.TRUST_PROXY) ? Number(env.TRUST_PROXY) : bool(env.TRUST_PROXY, false),
   allowPrivateNetwork: bool(env.ALLOW_PRIVATE_NETWORK, !isProd),
   enableMocks: bool(env.ENABLE_MOCKS, !isProd),
   workersEnabled: !bool(env.DISABLE_WORKERS, false),

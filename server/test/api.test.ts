@@ -279,3 +279,74 @@ describe('monitors, billing & portal', () => {
     assert.equal((await machine.post('/api/v1/services', { name: 'x', slug: 'x', baseUrl: 'http://example.com' })).status, 403);
   });
 });
+
+describe('production hardening', () => {
+  test('health, readiness and prometheus metrics', async () => {
+    assert.equal((await fetch(`${ctx.base}/healthz`)).status, 200);
+    const ready = await fetch(`${ctx.base}/readyz`);
+    assert.equal(ready.status, 200);
+    assert.equal((await ready.json()).db, true);
+    const text = await (await fetch(`${ctx.base}/metrics`)).text();
+    assert.match(text, /nexus_http_requests_total/);
+    assert.match(text, /nexus_gateway_request_duration_ms/);
+  });
+
+  test('password reset: request, reset with token, single use, sessions revoked', async () => {
+    const { client, user } = await signup(ctx.base, 'Reset Co');
+    const anon = new Client(ctx.base);
+    // Unknown emails get the same response (no account enumeration)
+    assert.equal((await anon.post('/api/v1/auth/forgot-password', { email: 'nobody@example.com' })).status, 202);
+    assert.equal((await anon.post('/api/v1/auth/forgot-password', { email: user.email })).status, 202);
+
+    const { insert } = await import('../src/db.ts');
+    const { sha256 } = await import('../src/lib/crypto.ts');
+    const token = 'known-reset-token-for-tests-0123456789';
+    await insert('password_resets', { id: 'pwr_test', user_id: user.id, token_hash: sha256(token), expires_at: Date.now() + 60_000, created_at: Date.now() });
+
+    assert.equal((await anon.post('/api/v1/auth/reset-password', { token: 'x'.repeat(30), password: 'newpassword1' })).status, 400);
+    assert.equal((await anon.post('/api/v1/auth/reset-password', { token, password: 'newpassword1' })).status, 200);
+    assert.equal((await anon.post('/api/v1/auth/reset-password', { token, password: 'another-pass' })).status, 400);
+    assert.equal((await client.get('/api/v1/auth/me')).status, 401, 'existing sessions are signed out');
+    assert.equal((await anon.post('/api/v1/auth/login', { email: user.email, password: 'newpassword1' })).status, 200);
+  });
+
+  test('gateway cache is invalidated by management writes', async () => {
+    const { client, org } = await signup(ctx.base, 'Cache Co');
+    const svc = await client.post('/api/v1/services', { name: 'P', slug: 'p', baseUrl: `${ctx.base}/mock` });
+    const key = await client.post('/api/v1/api-keys', { name: 'k', scopes: ['gateway'] });
+    const h = { 'x-api-key': key.data.secret };
+    const consumer = new Client(ctx.base);
+    assert.equal((await consumer.get(`/gw/${org.slug}/p/health`, h)).status, 200);
+    assert.equal((await client.patch(`/api/v1/services/${svc.data.service.id}`, { enabled: false })).status, 200);
+    assert.equal((await consumer.get(`/gw/${org.slug}/p/health`, h)).status, 404);
+  });
+
+  test('concurrent dispatchers never deliver the same message twice', async () => {
+    const { Dispatcher } = await import('../src/services/webhooks.ts');
+    const { all } = await import('../src/db.ts');
+    const { client } = await signup(ctx.base, 'Concurrency Co');
+    await client.post('/api/v1/webhooks/endpoints', { url: `${ctx.base}/mock/receiver`, eventTypes: ['*'] });
+    const ids: string[] = [];
+    for (let i = 0; i < 30; i++) ids.push((await client.post('/api/v1/webhooks/events', { eventType: 'load.test', payload: { i } })).data.message.id);
+    const workers = [new Dispatcher(), new Dispatcher(), new Dispatcher()];
+    await Promise.all(workers.map((w) => w.tick()));
+    const rows = await all(
+      `SELECT d.message_id, COUNT(a.id) AS attempts FROM deliveries d LEFT JOIN delivery_attempts a ON a.delivery_id = d.id
+        WHERE d.message_id IN (${ids.map(() => '?').join(',')}) GROUP BY d.message_id`,
+      ...ids,
+    );
+    assert.equal(rows.length, 30);
+    for (const r of rows) assert.equal(Number(r.attempts), 1);
+  });
+
+  test('usage is metered even before buffered writes are flushed', async () => {
+    const { client } = await signup(ctx.base, 'Meter Co');
+    const { periodUsage, incrementUsage } = await import('../src/lib/usage.ts');
+    const org = (await client.get('/api/v1/org')).data.org;
+    const before = await periodUsage(org.id, 'api_requests');
+    incrementUsage(org.id, 'api_requests', 5);
+    assert.equal(await periodUsage(org.id, 'api_requests'), before + 5);
+    const billing = await client.get('/api/v1/billing');
+    assert.equal(billing.status, 200);
+  });
+});

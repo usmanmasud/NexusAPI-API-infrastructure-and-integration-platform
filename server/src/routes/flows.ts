@@ -54,20 +54,20 @@ export function serviceResolver(org: string) {
   return (slug: string) => one<ServiceRow>('SELECT * FROM services WHERE org_id = ? AND slug = ?', org, slug);
 }
 
-function getFlow(req: any) {
-  const f = one('SELECT * FROM flows WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
+async function getFlow(req: any) {
+  const f = await one('SELECT * FROM flows WHERE id = ? AND org_id = ?', req.params.id, orgId(req));
   if (!f) throw notFound('Flow');
   return f;
 }
 
-router.get('/', requireAuth('read'), (req, res) => {
-  const rows = all('SELECT * FROM flows WHERE org_id = ? ORDER BY created_at', orgId(req));
+router.get('/', requireAuth('read'), async (req, res) => {
+  const rows = await all('SELECT * FROM flows WHERE org_id = ? ORDER BY created_at', orgId(req));
   res.json({ data: rows.map((f) => publicFlow(f, req.auth!.org.slug)) });
 });
 
-router.post('/', requireAuth('write'), (req, res) => {
+router.post('/', requireAuth('write'), async (req, res) => {
   const body = flowSchema.parse(req.body);
-  if (one('SELECT 1 FROM flows WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) throw conflict(`A flow with slug "${body.slug}" already exists`);
+  if (await one('SELECT 1 FROM flows WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) throw conflict(`A flow with slug "${body.slug}" already exists`);
   const now = Date.now();
   const row = {
     id: newId('flw'),
@@ -82,22 +82,22 @@ router.post('/', requireAuth('write'), (req, res) => {
     created_at: now,
     updated_at: now,
   };
-  insert('flows', row);
-  audit(req, 'flow.created', row.id, { name: row.name });
+  await insert('flows', row);
+  await audit(req, 'flow.created', row.id, { name: row.name });
   res.status(201).json({ flow: publicFlow(row, req.auth!.org.slug) });
 });
 
-router.get('/:id', requireAuth('read'), (req, res) => {
-  res.json({ flow: publicFlow(getFlow(req), req.auth!.org.slug) });
+router.get('/:id', requireAuth('read'), async (req, res) => {
+  res.json({ flow: publicFlow(await getFlow(req), req.auth!.org.slug) });
 });
 
-router.patch('/:id', requireAuth('write'), (req, res) => {
-  const f = getFlow(req);
+router.patch('/:id', requireAuth('write'), async (req, res) => {
+  const f = await getFlow(req);
   const body = flowSchema.partial().parse(req.body);
-  if (body.slug && body.slug !== f.slug && one('SELECT 1 FROM flows WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) {
+  if (body.slug && body.slug !== f.slug && await one('SELECT 1 FROM flows WHERE org_id = ? AND slug = ?', orgId(req), body.slug)) {
     throw conflict(`A flow with slug "${body.slug}" already exists`);
   }
-  run(
+  await run(
     'UPDATE flows SET name = ?, slug = ?, description = ?, method = ?, steps = ?, response_template = ?, enabled = ?, updated_at = ? WHERE id = ?',
     body.name ?? f.name,
     body.slug ?? f.slug,
@@ -109,19 +109,19 @@ router.patch('/:id', requireAuth('write'), (req, res) => {
     Date.now(),
     f.id,
   );
-  audit(req, 'flow.updated', f.id);
-  res.json({ flow: publicFlow(one('SELECT * FROM flows WHERE id = ?', f.id), req.auth!.org.slug) });
+  await audit(req, 'flow.updated', f.id);
+  res.json({ flow: publicFlow(await one('SELECT * FROM flows WHERE id = ?', f.id), req.auth!.org.slug) });
 });
 
-router.delete('/:id', requireAuth('write'), (req, res) => {
-  const f = getFlow(req);
-  run('DELETE FROM flows WHERE id = ?', f.id);
-  audit(req, 'flow.deleted', f.id, { name: f.name });
+router.delete('/:id', requireAuth('write'), async (req, res) => {
+  const f = await getFlow(req);
+  await run('DELETE FROM flows WHERE id = ?', f.id);
+  await audit(req, 'flow.deleted', f.id, { name: f.name });
   res.status(204).end();
 });
 
 router.post('/:id/run', requireAuth('write'), async (req, res) => {
-  const f = getFlow(req);
+  const f = await getFlow(req);
   const input = z
     .object({ body: z.unknown().optional(), query: z.record(z.unknown()).default({}), headers: z.record(z.string()).default({}) })
     .parse(req.body ?? {});

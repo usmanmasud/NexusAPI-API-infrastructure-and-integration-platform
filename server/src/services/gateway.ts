@@ -1,4 +1,5 @@
-import { insert } from '../db.ts';
+import { bufferLog } from '../lib/writeBuffer.ts';
+import { metrics } from '../lib/metrics.ts';
 import { decrypt } from '../lib/crypto.ts';
 import { HOP_BY_HOP, OutboundError, send, type OutboundResponse } from '../lib/http.ts';
 import { newId } from '../lib/ids.ts';
@@ -149,8 +150,11 @@ export interface LogEntry {
   requestId?: string;
 }
 
+/** Record a request in the analytics log (buffered; flushed in batches). */
 export function logRequest(e: LogEntry) {
-  insert('request_logs', {
+  metrics.gatewayRequests.inc({ kind: e.kind, class: `${Math.floor(e.status / 100)}xx` });
+  metrics.gatewayDuration.observe({ kind: e.kind }, e.latencyMs);
+  bufferLog({
     id: e.requestId ?? newId('req'),
     org_id: e.orgId,
     kind: e.kind,
@@ -224,7 +228,7 @@ function parseBody(res: OutboundResponse): unknown {
 export async function runFlow(
   flow: { steps: FlowStep[]; responseTemplate: unknown | null },
   input: FlowInput,
-  resolveService: (slug: string) => ServiceRow | undefined,
+  resolveService: (slug: string) => Promise<ServiceRow | undefined>,
 ): Promise<FlowResult> {
   const started = performance.now();
   const steps: Record<string, StepResult> = {};
@@ -238,7 +242,7 @@ export async function runFlow(
       results.push(skipped);
       continue;
     }
-    const service = resolveService(step.service);
+    const service = await resolveService(step.service);
     const t0 = performance.now();
     let result: StepResult;
     if (!service || !service.enabled) {

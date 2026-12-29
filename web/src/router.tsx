@@ -8,6 +8,8 @@ import Docs from './pages/marketing/Docs';
 import Login from './pages/auth/Login';
 import Signup from './pages/auth/Signup';
 import AcceptInvite from './pages/auth/AcceptInvite';
+import { ForgotPassword, ResetPassword } from './pages/auth/PasswordReset';
+import { Privacy, Terms } from './pages/marketing/Legal';
 import DevPortal from './pages/portal/DevPortal';
 import Overview from './pages/app/Overview';
 import Services from './pages/app/Services';
@@ -47,11 +49,15 @@ export const router = createBrowserRouter([
           { path: '/', element: <Landing /> },
           { path: '/pricing', element: <Pricing /> },
           { path: '/docs', element: <Docs /> },
+          { path: '/terms', element: <Terms /> },
+          { path: '/privacy', element: <Privacy /> },
         ],
       },
       { path: '/login', element: <Login /> },
       { path: '/signup', element: <Signup /> },
       { path: '/invite/:token', element: <AcceptInvite /> },
+      { path: '/forgot-password', element: <ForgotPassword /> },
+      { path: '/reset-password', element: <ResetPassword /> },
       { path: '/portal/:slug', element: <DevPortal /> },
       {
         path: '/app',

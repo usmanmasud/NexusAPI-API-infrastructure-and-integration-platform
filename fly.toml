@@ -1,0 +1,52 @@
+# Fly.io deployment: one always-on machine running the API and background workers,
+# with SQLite on a 1GB volume. Fits inside Fly's $5/month free allowance (~$3.84/month).
+#
+# First deploy (see README "Deploy free on Fly.io"):
+#   fly launch --copy-config --no-deploy        # pick an app name + region
+#   fly volumes create nexus_data --size 1      # same region as the app
+#   fly secrets set APP_SECRET=$(openssl rand -hex 32) PUBLIC_URL=https://<app-name>.fly.dev APP_URL=https://<app-name>.fly.dev
+#   fly deploy
+#
+# Keep exactly ONE machine: SQLite lives on one volume, and extra machines cost money.
+
+app = "nexusapi"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  PORT = "4000"
+  ROLE = "all"
+  DATABASE_PATH = "/data/nexus.db"
+  TRUST_PROXY = "1"
+  NODE_OPTIONS = "--max-old-space-size=384"
+
+[[mounts]]
+  source = "nexus_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 4000
+  force_https = true
+  # Stay running so webhook retries, uptime monitors and maintenance keep working.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 400
+    hard_limit = 600
+
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "15s"
+    timeout = "3s"
+    method = "GET"
+    path = "/readyz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

@@ -2,10 +2,10 @@ import type { Request } from 'express';
 import { insert, json } from '../db.ts';
 import { newId } from './ids.ts';
 
-export function audit(req: Request, action: string, target?: string | string[], metadata?: Record<string, unknown>) {
+export async function audit(req: Request, action: string, target?: string | string[], metadata?: Record<string, unknown>) {
   const a = req.auth;
   if (!a) return;
-  insert('audit_logs', {
+  await insert('audit_logs', {
     id: newId('aud'),
     org_id: a.org.id,
     actor_type: a.type,
@@ -19,8 +19,8 @@ export function audit(req: Request, action: string, target?: string | string[], 
   });
 }
 
-export function auditSystem(orgId: string, action: string, target?: string, metadata?: Record<string, unknown>) {
-  insert('audit_logs', {
+export async function auditSystem(orgId: string, action: string, target?: string, metadata?: Record<string, unknown>) {
+  await insert('audit_logs', {
     id: newId('aud'),
     org_id: orgId,
     actor_type: 'system',

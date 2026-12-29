@@ -1,397 +1,302 @@
+/**
+ * Database layer with two interchangeable drivers:
+ *   - SQLite (node:sqlite) for development, tests and single-node installs (default)
+ *   - PostgreSQL (pg) for production / horizontally scaled deployments (DATABASE_URL=postgres://...)
+ *
+ * All application SQL is written in the portable subset both engines accept, using `?` placeholders
+ * (rewritten to $1..$n for Postgres). Transactions are bound to the async context with
+ * AsyncLocalStorage, so helpers called inside tx() automatically use the transaction's connection.
+ */
 import fs from 'node:fs';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import pg from 'pg';
 import { config } from './config.ts';
+import { MIGRATIONS } from './migrations.ts';
 
 export type Row = Record<string, any>;
+// Route params may be typed as string | string[] by @types/express (wildcards); arrays are joined.
+export type Param = SQLInputValue | boolean | undefined | string[];
 
-const MIGRATIONS: string[] = [
-  /* 1: core schema */ `
-  CREATE TABLE users (
-    id TEXT PRIMARY KEY,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  );
+interface Executor {
+  query(sql: string, params: unknown[]): Promise<{ rows: Row[]; changes: number }>;
+}
 
-  CREATE TABLE sessions (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    token_hash TEXT NOT NULL UNIQUE,
-    ip TEXT,
-    user_agent TEXT,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_sessions_user ON sessions(user_id);
+interface Driver extends Executor {
+  dialect: 'sqlite' | 'postgres';
+  transaction<T>(fn: (exec: Executor) => Promise<T>): Promise<T>;
+  exec(sql: string): Promise<void>;
+  close(): Promise<void>;
+}
 
-  CREATE TABLE orgs (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    slug TEXT NOT NULL UNIQUE,
-    plan TEXT NOT NULL DEFAULT 'free',
-    billing_email TEXT,
-    stripe_customer_id TEXT,
-    stripe_subscription_id TEXT,
-    portal_enabled INTEGER NOT NULL DEFAULT 1,
-    portal_title TEXT,
-    portal_description TEXT,
-    portal_accent TEXT NOT NULL DEFAULT '#6366f1',
-    portal_support_url TEXT,
-    created_at INTEGER NOT NULL
-  );
+const norm = (params: Param[]): unknown[] =>
+  params.map((p) => (p === undefined ? null : typeof p === 'boolean' ? (p ? 1 : 0) : Array.isArray(p) ? p.join('/') : p));
 
-  CREATE TABLE memberships (
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (org_id, user_id)
-  );
-  CREATE INDEX idx_memberships_user ON memberships(user_id);
+// ---------- SQLite driver ----------
 
-  CREATE TABLE invites (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    email TEXT NOT NULL COLLATE NOCASE,
-    role TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    invited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
-    expires_at INTEGER NOT NULL,
-    accepted_at INTEGER,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_invites_org ON invites(org_id);
+/** Async mutex: SQLite has a single connection, so transactions must not interleave with other queries. */
+class Mutex {
+  private queue: (() => void)[] = [];
+  private locked = false;
+  async acquire(): Promise<() => void> {
+    if (this.locked) await new Promise<void>((resolve) => this.queue.push(resolve));
+    this.locked = true;
+    return () => {
+      const next = this.queue.shift();
+      if (next) next();
+      else this.locked = false;
+    };
+  }
+  get busy() {
+    return this.locked;
+  }
+}
 
-  CREATE TABLE api_keys (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    prefix TEXT NOT NULL,
-    key_hash TEXT NOT NULL UNIQUE,
-    environment TEXT NOT NULL DEFAULT 'live',
-    scopes TEXT NOT NULL,
-    allowed_services TEXT,
-    rate_limit_per_min INTEGER,
-    last_used_at INTEGER,
-    expires_at INTEGER,
-    revoked_at INTEGER,
-    created_by TEXT,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_api_keys_org ON api_keys(org_id);
-
-  CREATE TABLE services (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    base_url TEXT NOT NULL,
-    auth_type TEXT NOT NULL DEFAULT 'none',
-    auth_name TEXT,
-    auth_value_enc TEXT,
-    timeout_ms INTEGER NOT NULL DEFAULT 15000,
-    retries INTEGER NOT NULL DEFAULT 1,
-    rate_limit_per_min INTEGER,
-    strict_routes INTEGER NOT NULL DEFAULT 0,
-    is_public INTEGER NOT NULL DEFAULT 1,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    UNIQUE (org_id, slug)
-  );
-
-  CREATE TABLE routes (
-    id TEXT PRIMARY KEY,
-    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    method TEXT NOT NULL,
-    path TEXT NOT NULL,
-    summary TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT '',
-    request_example TEXT,
-    response_example TEXT,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_routes_service ON routes(service_id);
-
-  CREATE TABLE flows (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    method TEXT NOT NULL DEFAULT 'POST',
-    steps TEXT NOT NULL,
-    response_template TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    UNIQUE (org_id, slug)
-  );
-
-  CREATE TABLE request_logs (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    target_id TEXT,
-    target_slug TEXT,
-    api_key_id TEXT,
-    method TEXT NOT NULL,
-    path TEXT NOT NULL,
-    status INTEGER NOT NULL,
-    latency_ms INTEGER NOT NULL,
-    upstream_latency_ms INTEGER,
-    req_bytes INTEGER NOT NULL DEFAULT 0,
-    res_bytes INTEGER NOT NULL DEFAULT 0,
-    ip TEXT,
-    user_agent TEXT,
-    error TEXT,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_logs_org_time ON request_logs(org_id, created_at DESC);
-  CREATE INDEX idx_logs_target ON request_logs(org_id, target_id, created_at DESC);
-
-  CREATE TABLE event_types (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    example TEXT,
-    archived INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    UNIQUE (org_id, name)
-  );
-
-  CREATE TABLE webhook_endpoints (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    url TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    secret_enc TEXT NOT NULL,
-    event_types TEXT NOT NULL DEFAULT '["*"]',
-    headers TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    disabled_reason TEXT,
-    consecutive_failures INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_endpoints_org ON webhook_endpoints(org_id);
-
-  CREATE TABLE messages (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    event_type TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    idempotency_key TEXT,
-    source_id TEXT,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_messages_org_time ON messages(org_id, created_at DESC);
-  CREATE UNIQUE INDEX idx_messages_idem ON messages(org_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
-
-  CREATE TABLE deliveries (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    endpoint_id TEXT NOT NULL REFERENCES webhook_endpoints(id) ON DELETE CASCADE,
-    status TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at INTEGER,
-    last_status_code INTEGER,
-    last_error TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    completed_at INTEGER
-  );
-  CREATE INDEX idx_deliveries_due ON deliveries(status, next_attempt_at);
-  CREATE INDEX idx_deliveries_endpoint ON deliveries(endpoint_id, created_at DESC);
-  CREATE INDEX idx_deliveries_message ON deliveries(message_id);
-  CREATE INDEX idx_deliveries_org_time ON deliveries(org_id, created_at DESC);
-
-  CREATE TABLE delivery_attempts (
-    id TEXT PRIMARY KEY,
-    delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
-    org_id TEXT NOT NULL,
-    attempt_no INTEGER NOT NULL,
-    status_code INTEGER,
-    response_body TEXT,
-    error TEXT,
-    latency_ms INTEGER,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_attempts_delivery ON delivery_attempts(delivery_id);
-
-  CREATE TABLE sources (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    token TEXT NOT NULL UNIQUE,
-    event_type TEXT NOT NULL,
-    verify_type TEXT NOT NULL DEFAULT 'none',
-    verify_header TEXT,
-    verify_secret_enc TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    received_count INTEGER NOT NULL DEFAULT 0,
-    last_received_at INTEGER,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE monitors (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    url TEXT NOT NULL,
-    method TEXT NOT NULL DEFAULT 'GET',
-    headers TEXT,
-    interval_sec INTEGER NOT NULL DEFAULT 60,
-    timeout_ms INTEGER NOT NULL DEFAULT 10000,
-    expected_status INTEGER NOT NULL DEFAULT 200,
-    status TEXT NOT NULL DEFAULT 'pending',
-    paused INTEGER NOT NULL DEFAULT 0,
-    consecutive_failures INTEGER NOT NULL DEFAULT 0,
-    last_checked_at INTEGER,
-    last_latency_ms INTEGER,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE monitor_checks (
-    id TEXT PRIMARY KEY,
-    monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
-    org_id TEXT NOT NULL,
-    ok INTEGER NOT NULL,
-    status_code INTEGER,
-    latency_ms INTEGER,
-    error TEXT,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_checks_monitor_time ON monitor_checks(monitor_id, created_at DESC);
-
-  CREATE TABLE incidents (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
-    cause TEXT,
-    started_at INTEGER NOT NULL,
-    resolved_at INTEGER
-  );
-  CREATE INDEX idx_incidents_org ON incidents(org_id, started_at DESC);
-
-  CREATE TABLE usage_daily (
-    org_id TEXT NOT NULL,
-    day TEXT NOT NULL,
-    metric TEXT NOT NULL,
-    count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (org_id, metric, day)
-  );
-
-  CREATE TABLE audit_logs (
-    id TEXT PRIMARY KEY,
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    actor_type TEXT NOT NULL,
-    actor_id TEXT,
-    actor_label TEXT,
-    action TEXT NOT NULL,
-    target TEXT,
-    metadata TEXT,
-    ip TEXT,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX idx_audit_org_time ON audit_logs(org_id, created_at DESC);
-  `,
-];
-
-function open(): DatabaseSync {
-  const file = config.isTest ? ':memory:' : config.dbPath;
+function createSqlite(file: string): Driver {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
-  migrate(db);
-  return db;
-}
+  const cache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
+  const mutex = new Mutex();
+  const txStore = new AsyncLocalStorage<true>();
 
-function migrate(db: DatabaseSync) {
-  const current = (db.prepare('PRAGMA user_version').get() as Row).user_version as number;
-  for (let v = current; v < MIGRATIONS.length; v++) {
-    db.exec('BEGIN');
-    try {
-      db.exec(MIGRATIONS[v]);
-      db.exec(`PRAGMA user_version = ${v + 1}`);
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+  const raw = (sql: string, params: unknown[]) => {
+    let stmt = cache.get(sql);
+    if (!stmt) {
+      stmt = db.prepare(sql);
+      cache.set(sql, stmt);
     }
+    const p = params as SQLInputValue[];
+    if (/^\s*(SELECT|WITH|PRAGMA)/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+      return { rows: stmt.all(...p) as Row[], changes: 0 };
+    }
+    const r = stmt.run(...p);
+    return { rows: [], changes: Number(r.changes) };
+  };
+
+  return {
+    dialect: 'sqlite',
+    async query(sql, params) {
+      // Inside our own transaction: run directly. Otherwise wait for any open transaction to finish.
+      if (txStore.getStore() || !mutex.busy) return raw(sql, params);
+      const release = await mutex.acquire();
+      try {
+        return raw(sql, params);
+      } finally {
+        release();
+      }
+    },
+    async transaction(fn) {
+      const release = await mutex.acquire();
+      try {
+        return await txStore.run(true, async () => {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            const result = await fn({ query: async (s, p) => raw(s, p) });
+            db.exec('COMMIT');
+            return result;
+          } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
+          }
+        });
+      } finally {
+        release();
+      }
+    },
+    async exec(sql) {
+      db.exec(sql);
+    },
+    async close() {
+      db.close();
+    },
+  };
+}
+
+// ---------- Postgres driver ----------
+
+// Return BIGINT / NUMERIC as JS numbers (timestamps are epoch ms, well within 2^53).
+pg.types.setTypeParser(20, (v) => Number(v));
+pg.types.setTypeParser(1700, (v) => Number(v));
+
+const placeholderCache = new Map<string, string>();
+function toPg(sql: string): string {
+  let out = placeholderCache.get(sql);
+  if (out === undefined) {
+    let i = 0;
+    let inString = false;
+    out = '';
+    for (const ch of sql) {
+      if (ch === "'") inString = !inString;
+      out += ch === '?' && !inString ? `$${++i}` : ch;
+    }
+    placeholderCache.set(sql, out);
   }
+  return out;
 }
 
-export const db = open();
+function createPostgres(url: string): Driver {
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: config.db.poolSize,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+    statement_timeout: config.db.statementTimeoutMs,
+    ssl: config.db.ssl ? { rejectUnauthorized: config.db.sslRejectUnauthorized } : undefined,
+  } as pg.PoolConfig);
+  pool.on('error', (err) => console.error('postgres pool error', err.message));
 
-// Route params may be typed as string | string[] by @types/express (wildcards); arrays are joined.
-type Param = SQLInputValue | boolean | undefined | string[];
-const norm = (params: Param[]): SQLInputValue[] =>
-  params.map((p) => (p === undefined ? null : typeof p === 'boolean' ? (p ? 1 : 0) : Array.isArray(p) ? p.join('/') : p));
+  const run = async (client: pg.Pool | pg.PoolClient, sql: string, params: unknown[]) => {
+    const r = await client.query(toPg(sql), params);
+    return { rows: r.rows as Row[], changes: r.rowCount ?? 0 };
+  };
 
-const cache = new Map<string, ReturnType<DatabaseSync['prepare']>>();
-function stmt(sql: string) {
-  let s = cache.get(sql);
-  if (!s) {
-    s = db.prepare(sql);
-    cache.set(sql, s);
-  }
-  return s;
+  return {
+    dialect: 'postgres',
+    query: (sql, params) => run(pool, sql, params),
+    async transaction(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await fn({ query: (s, p) => run(client, s, p) });
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async exec(sql) {
+      await pool.query(sql);
+    },
+    async close() {
+      await pool.end();
+    },
+  };
 }
 
-export function one<T = Row>(sql: string, ...params: Param[]): T | undefined {
-  return stmt(sql).get(...norm(params)) as T | undefined;
+// ---------- Public API ----------
+
+const usePostgres = /^postgres(ql)?:\/\//.test(config.db.url);
+const driver: Driver = usePostgres ? createPostgres(config.db.url) : createSqlite(config.isTest && !config.db.url ? ':memory:' : config.dbPath);
+export const dialect = driver.dialect;
+
+const txContext = new AsyncLocalStorage<Executor>();
+const exec = (): Executor => txContext.getStore() ?? driver;
+
+export async function one<T = Row>(sql: string, ...params: Param[]): Promise<T | undefined> {
+  return (await exec().query(sql, norm(params))).rows[0] as T | undefined;
 }
 
-export function all<T = Row>(sql: string, ...params: Param[]): T[] {
-  return stmt(sql).all(...norm(params)) as T[];
+export async function all<T = Row>(sql: string, ...params: Param[]): Promise<T[]> {
+  return (await exec().query(sql, norm(params))).rows as T[];
 }
 
-export function run(sql: string, ...params: Param[]) {
-  return stmt(sql).run(...norm(params));
+export async function run(sql: string, ...params: Param[]): Promise<{ changes: number }> {
+  const r = await exec().query(sql, norm(params));
+  return { changes: r.changes };
 }
 
 /** Insert a row from an object of column -> value. */
 export function insert(table: string, row: Record<string, Param>) {
   const cols = Object.keys(row);
-  const sql = `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`;
-  return run(sql, ...cols.map((c) => row[c]));
+  return run(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, ...cols.map((c) => row[c]));
 }
 
-/** Update a row by id with only the defined fields. */
-export function update(table: string, id: string, fields: Record<string, Param>, scope?: { orgId: string }) {
-  const cols = Object.keys(fields).filter((k) => fields[k] !== undefined);
-  if (cols.length === 0) return;
-  let sql = `UPDATE ${table} SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`;
-  const params: Param[] = [...cols.map((c) => fields[c]), id];
-  if (scope) {
-    sql += ' AND org_id = ?';
-    params.push(scope.orgId);
+/** Multi-row insert, chunked to stay under parameter limits. All rows must share the same columns. */
+export async function insertMany(table: string, rows: Record<string, Param>[], chunk = 200) {
+  if (!rows.length) return;
+  const cols = Object.keys(rows[0]);
+  for (let i = 0; i < rows.length; i += chunk) {
+    const slice = rows.slice(i, i + chunk);
+    const tuple = `(${cols.map(() => '?').join(', ')})`;
+    await run(
+      `INSERT INTO ${table} (${cols.join(', ')}) VALUES ${slice.map(() => tuple).join(', ')}`,
+      ...slice.flatMap((r) => cols.map((c) => r[c])),
+    );
   }
-  return run(sql, ...params);
 }
 
-let depth = 0;
-export function tx<T>(fn: () => T): T {
-  if (depth > 0) return fn();
-  depth++;
-  db.exec('BEGIN IMMEDIATE');
+/** Run fn in a transaction. Nested calls reuse the outer transaction. */
+export async function tx<T>(fn: () => Promise<T>): Promise<T> {
+  if (txContext.getStore()) return fn();
+  return driver.transaction((executor) => txContext.run(executor, fn));
+}
+
+/** Run fn only if this instance obtains the named cluster-wide lock (Postgres advisory lock); always runs on SQLite. */
+export async function withClusterLock<T>(name: string, fn: () => Promise<T>): Promise<T | null> {
+  if (dialect === 'sqlite') return fn();
+  return tx(async () => {
+    const row = await one<{ locked: boolean }>('SELECT pg_try_advisory_xact_lock(hashtext(?)) AS locked', name);
+    return row?.locked ? fn() : null;
+  });
+}
+
+/** `FOR UPDATE SKIP LOCKED` on Postgres; empty on SQLite (single writer). */
+export const skipLocked = dialect === 'postgres' ? 'FOR UPDATE SKIP LOCKED' : '';
+
+let initialized: Promise<void> | null = null;
+
+/** Apply pending migrations. Safe to call concurrently from several instances. */
+export function initDb(): Promise<void> {
+  initialized ??= (async () => {
+    if (dialect === 'postgres') {
+      await driver.transaction(async (ex) => {
+        await ex.query('SELECT pg_advisory_xact_lock(727274)', []); // serialize migrations across replicas
+        await migrate(ex);
+      });
+    } else {
+      await migrate(driver);
+    }
+  })();
+  return initialized;
+}
+
+async function migrate(ex: Executor) {
+  await ex.query('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at BIGINT NOT NULL)', []);
+  let applied = new Set((await ex.query('SELECT version FROM schema_migrations', [])).rows.map((r) => Number(r.version)));
+  if (dialect === 'sqlite' && applied.size === 0) {
+    // Databases created before schema_migrations existed tracked their version in PRAGMA user_version.
+    const legacy = Number((await ex.query('PRAGMA user_version', [])).rows[0]?.user_version ?? 0);
+    for (let v = 1; v <= legacy; v++) await ex.query('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', [v, Date.now()]);
+    applied = new Set(Array.from({ length: legacy }, (_, i) => i + 1));
+  }
+  for (const [i, sql] of MIGRATIONS.entries()) {
+    const version = i + 1;
+    if (applied.has(version)) continue;
+    const apply = async (e: Executor) => {
+      for (const statement of sql.split(/;\s*\n/).map((s) => s.trim()).filter(Boolean)) await e.query(statement, []);
+      await e.query('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)', [version, Date.now()]);
+    };
+    if (dialect === 'sqlite') await driver.transaction(apply);
+    else await apply(ex); // already inside the migration transaction
+  }
+}
+
+export async function ping(): Promise<boolean> {
   try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  } finally {
-    depth--;
+    await driver.query('SELECT 1 AS ok', []);
+    return true;
+  } catch {
+    return false;
   }
+}
+
+export async function closeDb() {
+  await driver.close();
+}
+
+/** Test helper: remove all data (keeps schema). */
+export async function truncateAll() {
+  const tables = [
+    'delivery_attempts', 'deliveries', 'messages', 'webhook_endpoints', 'event_types', 'sources', 'monitor_checks',
+    'incidents', 'monitors', 'request_logs', 'routes', 'flows', 'services', 'api_keys', 'invites', 'password_resets',
+    'memberships', 'sessions', 'audit_logs', 'usage_daily', 'orgs', 'users',
+  ];
+  for (const t of tables) await run(`DELETE FROM ${t}`);
 }
 
 export const json = {

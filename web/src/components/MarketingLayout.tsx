@@ -67,7 +67,7 @@ export function MarketingLayout() {
           </div>
           {[
             ['Platform', [['API Gateway', '/#platform'], ['Flows', '/#platform'], ['Webhooks', '/#platform'], ['Monitoring', '/#platform']]],
-            ['Company', [['Pricing', '/pricing'], ['Solutions', '/#solutions'], ['Contact sales', 'mailto:sales@nexusapi.dev']]],
+            ['Company', [['Pricing', '/pricing'], ['Solutions', '/#solutions'], ['Contact sales', 'mailto:sales@nexusapi.dev'], ['Terms', '/terms'], ['Privacy', '/privacy']]],
             ['Developers', [['Documentation', '/docs'], ['API reference', '/docs#api'], ['Status', '/healthz']]],
           ].map(([title, links]) => (
             <div key={title as string}>

@@ -1,0 +1,107 @@
+# Production stack: Caddy (TLS + load balancing) -> N stateless API replicas -> Postgres + Redis,
+# with a separate worker tier for webhook delivery, uptime checks and maintenance.
+#
+#   cp .env.example .env    # set SITE_ADDRESS, PUBLIC_URL, APP_SECRET, POSTGRES_PASSWORD
+#   docker compose -f docker-compose.prod.yml up -d --build
+#   docker compose -f docker-compose.prod.yml up -d --scale api=4 --scale worker=2
+x-app: &app
+  build: .
+  image: nexusapi:latest
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  environment: &env
+    NODE_ENV: production
+    DATABASE_URL: postgres://nexus:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/nexus
+    DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
+    REDIS_URL: redis://redis:6379
+    PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL, e.g. https://api.example.com}
+    APP_URL: ${PUBLIC_URL}
+    APP_SECRET: ${APP_SECRET:?Set APP_SECRET to a random string of 32+ characters}
+    TRUST_PROXY: "1"
+    METRICS_TOKEN: ${METRICS_TOKEN:-}
+    BILLING_MODE: ${BILLING_MODE:-stripe}
+    ENABLE_MOCKS: ${ENABLE_MOCKS:-false}
+    ALLOW_PRIVATE_NETWORK: ${ALLOW_PRIVATE_NETWORK:-false}
+    STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+    STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+    STRIPE_PRICE_GROWTH: ${STRIPE_PRICE_GROWTH:-}
+    STRIPE_PRICE_SCALE: ${STRIPE_PRICE_SCALE:-}
+    RESEND_API_KEY: ${RESEND_API_KEY:-}
+    EMAIL_FROM: ${EMAIL_FROM:-NexusAPI <no-reply@example.com>}
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?Set SITE_ADDRESS to your domain, e.g. api.example.com}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - api
+
+  api:
+    <<: *app
+    environment:
+      <<: *env
+      ROLE: web
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4000/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
+  worker:
+    <<: *app
+    environment:
+      <<: *env
+      ROLE: worker
+    deploy:
+      replicas: ${WORKER_REPLICAS:-1}
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_DB: nexus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=256MB"]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus -d nexus"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Redis holds only ephemeral state (rate-limit windows, pub/sub): no persistence needed.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-ttl"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pg-data:
+  caddy-data:
+  caddy-config:
