@@ -55,6 +55,21 @@ The demo services point at built-in mock upstreams under `/mock/*` (enabled with
 
 NexusAPI ships with two deployment shapes. Both use the same image and code.
 
+### Deploy free on Render + Supabase (no card)
+
+This runs the whole app on a free Render web service, using [render.yaml](render.yaml), with a free Supabase Postgres database.
+
+1. **Database.** Create a free project at supabase.com in the region nearest your users, for example Frankfurt. Open **Connect** and copy the **Session pooler** connection string, which uses IPv4 on port 5432. Put your database password in it.
+2. **App.** At render.com, choose **New → Blueprint** and select this GitHub repository. Render reads `render.yaml`, generates `APP_SECRET`, and asks for `DATABASE_URL`. Paste the Supabase string there. The public URL is detected automatically from Render.
+3. **Keep it awake.** Free Render services sleep after 15 minutes without traffic. While asleep, webhooks and uptime monitors pause, and the first request takes about a minute. Point a free uptime pinger, such as UptimeRobot or cron-job.org, at `https://<your-app>.onrender.com/healthz` every 5 minutes. One always-on service fits within Render's 750 free hours per month.
+
+Free-tier limits:
+
+- **Supabase:** a 500 MB database. Retention cleanup keeps logs within plan limits. Projects pause after a week with no activity, which won't happen while the app is running.
+- **Render:** 512 MB RAM and a shared CPU.
+
+When you can pay, upgrade either service in place. No code changes are needed.
+
 ### Deploy free on Fly.io
 
 [fly.toml](fly.toml) runs one always-on machine (shared-cpu-1x, 512MB) with SQLite on a 1GB volume. That costs about $3.84/month, inside Fly.io's $5 monthly free allowance. The allowance requires a card on the account. Without a card, Fly gives a one-time $1 credit for 7 days and stops machines after 5 minutes. If usage passes $5 in a month, that whole month is billed at normal rates, so keep exactly one machine.

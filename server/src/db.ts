@@ -137,8 +137,15 @@ function toPg(sql: string): string {
 }
 
 function createPostgres(url: string): Driver {
+  // When SSL is configured explicitly, drop sslmode/ssl query params: pg lets them override our settings.
+  let connectionString = url;
+  if (config.db.ssl) {
+    const u = new URL(url);
+    for (const k of ['sslmode', 'ssl', 'sslrootcert', 'sslcert', 'sslkey']) u.searchParams.delete(k);
+    connectionString = u.toString();
+  }
   const pool = new pg.Pool({
-    connectionString: url,
+    connectionString,
     max: config.db.poolSize,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,

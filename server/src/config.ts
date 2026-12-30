@@ -6,7 +6,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const isProd = env.NODE_ENV === 'production';
 const isTest = env.NODE_ENV === 'test';
 const port = Number(env.PORT ?? 4000);
-const publicUrl = (env.PUBLIC_URL ?? `http://localhost:${port}`).replace(/\/$/, '');
+// Hosting platforms often provide the public address themselves (Render: RENDER_EXTERNAL_URL, Fly: FLY_APP_NAME).
+const platformUrl = env.RENDER_EXTERNAL_URL ?? (env.FLY_APP_NAME ? `https://${env.FLY_APP_NAME}.fly.dev` : undefined);
+const publicUrl = (env.PUBLIC_URL || platformUrl || `http://localhost:${port}`).replace(/\/$/, '');
 
 function bool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined || value === '') return fallback;

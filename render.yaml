@@ -1,0 +1,33 @@
+# Render Blueprint: free web service running the API, dashboard and background workers.
+# The database is an external free Postgres (e.g. Supabase): paste its connection string
+# as DATABASE_URL when Render asks. See README "Deploy free on Render".
+services:
+  - type: web
+    name: nexusapi
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /readyz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ROLE
+        value: all
+      - key: TRUST_PROXY
+        value: "1"
+      - key: APP_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: "true"
+      # Supabase's pooler uses its own certificate authority.
+      - key: DATABASE_SSL_REJECT_UNAUTHORIZED
+        value: "false"
+      # Free poolers allow few connections.
+      - key: DATABASE_POOL_SIZE
+        value: "5"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=384
